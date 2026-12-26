@@ -50,12 +50,64 @@ namespace RadicalConformance
             Conf.Line("position read " + Conf.P(position) + " " + Hits(origin + 2 * Vector3.right));
         }
 
+        static string LayerHits(Vector3 point)
+        {
+            string hits = "";
+            for (int layer = 8; layer <= 11; ++layer)
+                hits += Conf.B(Physics.Raycast(point + Vector3.up * 3, Vector3.down, 6, 1 << layer));
+            return hits;
+        }
+
+        static void CheckLayers()
+        {
+            var root = new GameObject("Compound");
+            root.transform.position = Vector3.forward * 100;
+            root.layer = 8;
+            root.AddComponent<Rigidbody>().isKinematic = true;
+            root.AddComponent<BoxCollider>();
+            var child = new GameObject("Attached");
+            child.transform.SetParent(root.transform, false);
+            child.transform.localPosition = Vector3.right * 3;
+            child.layer = 9;
+            child.AddComponent<SphereCollider>();
+            var nested = new GameObject("Nested");
+            nested.transform.SetParent(child.transform, false);
+            nested.transform.localPosition = Vector3.right * 3;
+            nested.layer = 10;
+            nested.AddComponent<Rigidbody>().isKinematic = true;
+            nested.AddComponent<BoxCollider>();
+            Physics.autoSyncTransforms = true;
+            Physics.SyncTransforms();
+            root.layer = 11;
+            Conf.Line("root layer " + LayerHits(root.transform.position) + " " + LayerHits(child.transform.position)
+                      + " " + LayerHits(nested.transform.position));
+            child.layer = 8;
+            Conf.Line("child layer " + LayerHits(root.transform.position) + " " + LayerHits(child.transform.position)
+                      + " " + LayerHits(nested.transform.position));
+
+            Physics.autoSyncTransforms = false;
+            var a = new GameObject("First");
+            var b = new GameObject("Second");
+            var before = Vector3.forward * 110;
+            a.transform.position = before + Vector3.left * 3;
+            b.transform.position = before;
+            a.layer = b.layer = 8;
+            a.AddComponent<CharacterController>();
+            b.AddComponent<CharacterController>();
+            Physics.SyncTransforms();
+            b.transform.position = before + Vector3.right * 3;
+            a.layer = 9;
+            Conf.Line("controller layer " + LayerHits(a.transform.position) + " " + LayerHits(before)
+                      + " " + LayerHits(b.transform.position));
+        }
+
         protected override void Step()
         {
             if (Frame != 0) return;
             bool saved = Physics.autoSyncTransforms;
             Conf.Line("initial " + Conf.B(saved));
             for (int i = 0; i < transform.childCount; i++) Check(transform.GetChild(i));
+            CheckLayers();
             Physics.autoSyncTransforms = saved;
             Finish();
         }

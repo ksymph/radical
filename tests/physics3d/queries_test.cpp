@@ -538,10 +538,20 @@ void exercise() {
     expect(!test(&scene, &ray, 5, high, 0) && ray_all(&scene, &moved, 5, high, 2) == buffer &&
            results.capacity == 1 && results.data[0].collider == cc->instance_id,
            "step publishes only the last target without a duplicate SDK proxy");
+    auto* other_walker = player::create_game_object("Other controller");
+    other_walker->layer = 31;
+    other_walker->transform()->set_position({3, 0, 8});
+    other_walker->add_component(new physics3d::CharacterController());
+    sync();
+    other_walker->transform()->set_position({3, 0, 12});
     walker->layer = 2;
-    bump_layer_generation();
+    bump_layer_generation_for(walker);
     expect(!test(&scene, &moved, 5, high, 2) && test(&scene, &moved, 5, 4, 1),
            "query layer changes without a fixed step");
+    const Ray original{{0, 0, 8}, ray.direction};
+    expect(test(&scene, &original, 5, high, 1),
+           "a controller layer change leaves another controller's unsynced pose alone");
+    player::destroy_immediate(other_walker);
     walker->transform()->local_scale = {-2, 3, 1};
     cc->shape.center = {0.5f, 0, 0};
     sync();
@@ -992,7 +1002,7 @@ void layer_filtered_dirty_sync() {
     enemy_root->transform()->set_position({10.f, 10.f, 0.f});  // enemy_mid world X = 12.0
     expect(raycast(&scene, &wall_ray, 20.f, &hit, mask_world, 1), "defer enemy move while querying layer 8");
     enemy_mid->layer = layer_world;
-    bump_layer_generation();
+    bump_layer_generation_for(enemy_mid);
     expect(raycast(&scene, &enemy_ray, 25.f, &hit, mask_world, 1) && hit.collider == enemy_box->instance_id &&
                std::abs(hit.distance - 16.5f) < 0.001f,
            "runtime layer change publishes previously deferred transform onto new layer");
@@ -1008,6 +1018,19 @@ void layer_filtered_dirty_sync() {
     expect(raycast(&scene, &comp_ray, 25.f, &hit, mask_child, 1) && hit.collider == comp_child_box->instance_id &&
                std::abs(hit.distance - 14.5f) < 0.001f,
            "re-enabling detectCollisions restores dynamic layer mask and flushes deferred pose");
+
+    wall->game_object->layer = layer_child;
+    bump_layer_generation_for(wall->game_object);
+    expect(!raytest(&scene, &wall_ray, 20.f, mask_world, 1) &&
+               raycast(&scene, &wall_ray, 20.f, &hit, mask_child, 1) && hit.collider == wall->instance_id,
+           "a static collider moves between query masks without a body");
+    player::set_behaviour_enabled(wall, false);
+    wall->game_object->layer = layer_world;
+    bump_layer_generation_for(wall->game_object);
+    expect(!raytest(&scene, &wall_ray, 20.f, mask_world | mask_child, 1), "a layer edit keeps a disabled shape absent");
+    player::set_behaviour_enabled(wall, true);
+    expect(raycast(&scene, &wall_ray, 20.f, &hit, mask_world, 1) && hit.collider == wall->instance_id &&
+               !physics3d::sync_stats_for_test().full_syncs, "re-enabling uses the current layer incrementally");
 
     set_auto(false);
     retire_object(ctrl);

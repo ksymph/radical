@@ -21,4 +21,7 @@ explicit 01
 body off p:0 p:7071
 rotation read p:0 p:30000 1
 position read p:0 1
+root layer 0001 0100 0010
+child layer 0001 1000 0010
+controller layer 0100 1000 0000
 END
