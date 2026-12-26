@@ -33,7 +33,10 @@ import unityfs  # noqa: E402
 
 MODES = ("EventDefined", "Void", "Object", "Int", "Float", "String", "Bool")
 MONO_BEHAVIOUR, MONO_SCRIPT = 114, 115
-_RUN = re.compile(rb"[\x20-\x7e]{3,}")
+# Both candidate strings are length-prefixed (<=1024), little-endian and
+# begin with an identifier. Match the two zero high bytes of their length
+# in the regex engine instead of parsing every word of every printable run.
+_NAME_START = re.compile(rb"\x00\x00[A-Za-z_][\x20-\x7e]{2}")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.`+<>\[\]=, ]*, [A-Za-z0-9_.\-]+\Z")
 
@@ -321,17 +324,18 @@ def in_call_array(found, at, data):
 def scan_bytes(data, start=0, end=None):
     """Every PersistentCall in data[start:end]: a list of (offset, call)."""
     found = {}
-    for m in _RUN.finditer(data, start, len(data) if end is None else end):
-        # A string's length precedes it, and its first byte may itself be printable: try each aligned start.
-        lo, hi = m.start(), m.end()
-        for t in range(lo + (-lo) % 4, hi, 4):
-            # As m_TargetAssemblyTypeName (a PPtr before its length) or as m_MethodName after an empty type name.
-            for at in (t - 16, t - 20):
-                if at in found or at < start:
-                    continue
-                call = parse_call(data, at)
-                if call:
-                    found[at] = call
+    for m in _NAME_START.finditer(data, start, len(data) if end is None else end):
+        t = m.start() + 2
+        if t % 4:
+            continue
+        # The type name follows a PPtr and a length. Older calls without a
+        # type name have an extra zero length before the method length.
+        for at in (t - 16, t - 20):
+            if at < start or at in found:
+                continue
+            call = parse_call(data, at)
+            if call:
+                found[at] = call
     return sorted(found.items())
 
 

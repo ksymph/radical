@@ -157,6 +157,20 @@ class PersistentCalls(unittest.TestCase):
             self.assertEqual(pc.uses_ui_toolkit(d),
                              ("UnityEngine.UIElements.UIDocument", "UnityEngine.UIElementsModule"))
 
+    def test_candidate_scan(self):
+        # Printable low length byte, long type, short method, and old calls
+        # where only the method supplies a printable run.
+        for name, method in [("A" * 33 + ", B", "M"), ("_" * 1021 + ", B", "X"),
+                             ("A.B, C", "_"), ("", "_Go")]:
+            with self.subTest(name=name[:12]):
+                blob = call((0, 5), name, method)
+                start = 8192
+                data = b"Z" * start + blob
+                self.assertEqual(pc.scan_bytes(data), [(start, pc.parse_call(data, start))])
+                self.assertEqual(pc.scan_bytes(data, start), pc.scan_bytes(data))
+                self.assertFalse(pc.scan_bytes(data, start + 1))
+                self.assertFalse(pc.scan_bytes(data, 0, start + 16))
+
     def test_shape_checks(self):
         good = call((0, 5), "A.B, C", "M", mode=3)
         self.assertEqual(pc.parse_call(good, 0)["method"], "M")
