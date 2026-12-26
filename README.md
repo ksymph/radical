@@ -8,7 +8,7 @@
 
 Radical plays Unity games on the PS Vita and PC without Unity. It takes the files a game already ships with (its levels, art, sound and compiled code) and runs them on its own open-source engine.
 
-An [experimental Nintendo Switch homebrew target](docs/switch.md) cross-compiles game packs to ARM64 with devkitPro and libnx.
+**Nintendo Switch support is experimental.** The [homebrew target](docs/switch.md) cross-compiles game packs to ARM64 with devkitPro and libnx. Switch testing so far is limited to Rubinite and SUPERHOT in a patched version of Ryujinx.
 
 ## Why not just use Unity?
 
