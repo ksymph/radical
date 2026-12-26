@@ -507,6 +507,7 @@ struct World {
         ClassID class_id = ClassID::Object;
     };
     std::vector<DirtyStructItem> dirty_struct;
+    bool dirty_controller_layers = false;  // Queries see controller changes even with autoSyncTransforms off.
     std::unordered_set<uint32_t> notified_destroying_colliders;
     bool dirty_joints = false;
     bool force_full_struct_sync = true;
@@ -631,10 +632,8 @@ void bump_subtree_collider_epochs(const Transform* root) {
     }
 }
 
-bool is_physics3d_component(ClassID id) {
+bool is_physics3d_collider(ClassID id) {
     switch (id) {
-        case ClassID::Rigidbody:
-        case ClassID::CharacterJoint:
         case ClassID::MeshCollider:
         case ClassID::BoxCollider:
         case ClassID::SphereCollider:
@@ -643,6 +642,18 @@ bool is_physics3d_component(ClassID id) {
             return true;
         default: return false;
     }
+}
+
+bool is_physics3d_component(ClassID id) {
+    return id == ClassID::Rigidbody || id == ClassID::CharacterJoint || is_physics3d_collider(id);
+}
+
+void enqueue_struct_item(const Component* c, uint64_t flush) {
+    if (world.dirty_struct.size() >= 2048) {
+        world.force_full_struct_sync = true;
+        return;
+    }
+    world.dirty_struct.push_back({const_cast<Component*>(c), c->instance_id, c->creation, flush, c->class_id});
 }
 
 void enqueue_struct_dirty_one(const Component* c) {
@@ -662,10 +673,6 @@ void enqueue_struct_dirty_one(const Component* c) {
             return;
         default:
             return;
-    }
-    if (world.dirty_struct.size() >= 2048) {
-        world.force_full_struct_sync = true;
-        return;
     }
     const uint64_t cur_flush = graveyard_flush_epoch();
     if (c->class_id != ClassID::Rigidbody && !c->game_object) {
@@ -696,19 +703,12 @@ void enqueue_struct_dirty_one(const Component* c) {
             }
         }
     }
-    world.dirty_struct.push_back(
-        {const_cast<Component*>(c), c->instance_id, c->creation, cur_flush, c->class_id});
+    enqueue_struct_item(c, cur_flush);
     if (c->class_id != ClassID::Rigidbody) {
         if (c->game_object) {
             if (Transform* t = c->game_object->transform()) {
                 t->watch_physics3d();
-                if (Rigidbody* rb = attached_rigidbody(t); rb && !rb->destroyed) {
-                    if (world.dirty_struct.size() >= 2048) {
-                        world.force_full_struct_sync = true;
-                        return;
-                    }
-                    world.dirty_struct.push_back({rb, rb->instance_id, rb->creation, cur_flush, ClassID::Rigidbody});
-                }
+                if (Rigidbody* rb = attached_rigidbody(t); rb && !rb->destroyed) enqueue_struct_item(rb, cur_flush);
             }
         }
     } else if (c->game_object) {
@@ -1013,21 +1013,34 @@ void on_physics3d_reparent(Transform* t, Transform* old_parent) {
 }
 
 void on_physics3d_layer_changed(GameObject* go) {
-    if (!go || !go->has_activity_observer(GameObject::kObserverPhysics3D)) return;
-    g_activity_epoch.fetch_add(1, std::memory_order_relaxed);
-    g_structure_epoch.fetch_add(1, std::memory_order_relaxed);
-    const bool has_rb = go->has_activity_observer(GameObject::kObserverRigidbody);
-    if (has_rb) {
-        bump_subtree_collider_epochs(go->transform());
-        enqueue_struct_subtree(go->transform());
-    }
+    if (!go || !go->has_activity_observer(GameObject::kObserverPhysics3D) ||
+        !player::active_in_hierarchy_for_scripts(go) || go->destroying) return;
+
+    // Layers belong to each collider's GameObject. A compound needs one refresh of
+    // its owning actor, even for multiple local shapes. No child inherits the edit.
+    bool changed = false;
+    bool owner_queued = false;
     for (auto* c : go->components) {
-        if (!c) continue;
-        bump_collider_class_epoch(c->class_id);
-        if (!has_rb) enqueue_struct_dirty_one(c);
+        if (!c || c->destroyed || c->destroying || c->persistent_asset) continue;
+        if (!is_physics3d_collider(c->class_id) || !static_cast<Behaviour*>(c)->enabled) continue;
+        Component* target = c;
         if (c->class_id == ClassID::CharacterController) {
-            g_controller_activity_epoch.fetch_add(1, std::memory_order_relaxed);
+            world.dirty_controller_layers = true;
+        } else {
+            bump_collider_class_epoch(c->class_id);
+            if (owner_queued) continue;
+            if (Rigidbody* rb = attached_rigidbody(go->transform())) {
+                target = rb;
+                owner_queued = true;
+            }
         }
+        changed = true;
+        if (world.scene && !world.force_full_struct_sync)
+            enqueue_struct_item(target, graveyard_flush_epoch());
+    }
+    if (changed) {
+        g_activity_epoch.fetch_add(1, std::memory_order_relaxed);
+        g_structure_epoch.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
@@ -2256,6 +2269,7 @@ static void sync_world(bool simulate, bool force_all = false) {
     clear_pending_dirty();
     world.dirty_state_bodies.clear();
     world.dirty_struct.clear();
+    world.dirty_controller_layers = false;
     world.dirty_joints = false;
     world.force_full_struct_sync = false;
     world.transform_epoch = Transform::physics3d_change_generation.load(std::memory_order_relaxed);
@@ -2395,6 +2409,7 @@ static bool query_structural_sync_needed() {
            world.instance_epoch != instance_id_change_epoch() ||
            world.layer_epoch != physics3d_layer_generation() ||
            world.synced_layers != settings().layers ||
+           world.dirty_controller_layers ||
            world.controller_activity_epoch != g_controller_activity_epoch.load(std::memory_order_relaxed);
 }
 
@@ -3699,6 +3714,7 @@ static bool try_sync_structural_incremental() {
 
     auto items = std::move(world.dirty_struct);
     world.dirty_struct.clear();
+    world.dirty_controller_layers = false;
     for (const auto& db : world.dirty_state_bodies) {
         items.push_back({db.ptr, db.instance_id, db.creation, db.flush_epoch, ClassID::Rigidbody});
     }
@@ -3761,6 +3777,19 @@ static bool try_sync_structural_incremental() {
             sync_collider(c, shape, static_map, false);
         };
         switch (item.class_id) {
+            case ClassID::CharacterController: {
+                // Lifecycle changes already refresh all controllers below.
+                if (controllers_dirty) break;
+                auto* ctrl = obj ? fast_object_cast<CharacterController>(obj) : nullptr;
+                if (auto* t = ctrl ? active_transform(ctrl) : nullptr) {
+                    world.colliders.upsert(ctrl, cur_flush);
+                    sync_controller(ctrl, t, false);
+                } else {
+                    if (ctrl) ctrl->collision_flags = 0;
+                    world.removals.collect_one(world.controllers, item.creation);
+                }
+                break;
+            }
             case ClassID::BoxCollider: {
                 auto* bc = obj ? fast_object_cast<BoxCollider>(obj) : nullptr;
                 BoxShape s = bc ? BoxShape{bc->center, bc->size} : BoxShape{};
@@ -4172,27 +4201,48 @@ static bool flush_dirty_state_bodies() {
     return true;
 }
 
-static void sync_for_fixed_step() {
+static void sync_for_fixed_step(bool prof) {
+    // Each emplace ends the preceding phase inside fixed_sync. Keep counter
+    // registration and clock reads entirely off the unprofiled path.
+    std::optional<profile::Scope> phase;
+    if (prof) {
+        static auto* const listeners = profile::counter("physics3d: sync_listeners");
+        phase.emplace(listeners);
+    }
     refresh_new_monobehaviour_listeners();
-    if (full_sync_needed() && !try_sync_structural_incremental()) {
+    auto sync_structure = [&] {
+        if (prof) {
+            static auto* const structural = profile::counter("physics3d: sync_structural");
+            phase.emplace(structural);
+        }
+        if (!full_sync_needed() || try_sync_structural_incremental()) return true;
         sync_world(true);
-        return;
+        return false;
+    };
+    if (!sync_structure()) return;
+    if (prof) {
+        static auto* const transforms = profile::counter("physics3d: sync_transforms");
+        phase.emplace(transforms);
     }
-    const bool tf_work = sync_dirty_transforms(kAllSyncLayers);
-    if (tf_work && full_sync_needed() && !try_sync_structural_incremental()) {
-        sync_world(true);
-        return;
-    }
+    if (sync_dirty_transforms(kAllSyncLayers) && !sync_structure()) return;
     if (!world.scene) {
         sync_world(true);
         return;
     }
-    const bool had_dirty_bodies = !world.dirty_state_bodies.empty();
-    if (had_dirty_bodies) {
-        if (!flush_dirty_state_bodies() || (full_sync_needed() && !try_sync_structural_incremental())) {
+    if (!world.dirty_state_bodies.empty()) {
+        if (prof) {
+            static auto* const state = profile::counter("physics3d: sync_dirty_state");
+            phase.emplace(state);
+        }
+        if (!flush_dirty_state_bodies()) {
             sync_world(true);
             return;
         }
+        if (!sync_structure()) return;
+    }
+    if (prof) {
+        static auto* const step = profile::counter("physics3d: sync_step");
+        phase.emplace(step);
     }
     if (!world.bodies.sync_step(*world.scene, g_sync_stats.step_body_visits)) {
         sync_world(true);
@@ -4213,7 +4263,7 @@ void fixed_update(float seconds) {
     {
         std::optional<profile::Scope> sc;
         if (prof) sc.emplace(c_sync);
-        sync_for_fixed_step();
+        sync_for_fixed_step(prof);
     }
     // An empty scene skips the simulation and fetch. PhysX returns released constraint IDs
     // to the pool at fetch, so even an otherwise idle step would reorder the next joint group.

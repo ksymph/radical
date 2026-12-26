@@ -1016,6 +1016,86 @@ void rejected_fixed_steps() {
     physics3d::shutdown();
 }
 
+void nested_layer_changes() {
+    physics3d::shutdown();
+    const bool saved_auto_sync = settings().auto_sync_transforms;
+    settings().auto_sync_transforms = true;
+    auto set_layer = [](GameObject* go, int layer) {
+        go->layer = layer;
+        bump_layer_generation_for(go);
+    };
+    auto hits = [](float x, int layer, Component* c) {
+        const uint32_t mask = 1u << layer;
+        auto hit = query_scene(mask)->raycast({x, 0, -2}, {0, 0, 1}, 4, mask);
+        return c ? hit && hit->collider == c->creation : !hit;
+    };
+
+    // An outer body with no local shape, a compound and independent nested bodies.
+    Dynamics d;
+    d.kinematic = true;
+    d.use_gravity = false;
+    auto* root = player::create_game_object("Root");
+    root->add_component(Rigidbody::create_managed(d));
+    auto* parent = root;
+    constexpr int count = 22;
+    BoxCollider* boxes[count];
+    Rigidbody* sleeper = nullptr;
+    for (int i = 0; i < 2 * count; ++i) {
+        auto* go = player::create_game_object("Link");
+        go->transform()->set_parent(parent->transform(), false);
+        go->transform()->set_local_position({3, 0, 0});
+        go->layer = 8;
+        d.kinematic = i != count - 1;
+        auto* rb = Rigidbody::create_managed(d);
+        go->add_component(rb);
+        if (!d.kinematic) sleeper = rb;
+        auto* box = component<BoxCollider>(go);
+        if (i < count) boxes[i] = box;
+        if (i == count) player::set_active(go, false);
+        parent = go;
+    }
+    auto* first = boxes[0]->game_object;
+    auto* child = player::create_game_object("Attached");
+    child->transform()->set_parent(first->transform(), false);
+    child->transform()->set_local_position({-3, 0, 0});
+    child->layer = 9;
+    auto* sphere = component<SphereCollider>(child);
+    fixed_update(dt);
+    sleeper->set_sleeping(true);
+    fixed_update(dt);
+
+    reset_sync_stats_for_test();
+    set_layer(root, 10);
+    fixed_update(dt);
+    expect_eq(sync_stats_for_test().step_body_visits, 0u, "a body without local colliders queues no layer work");
+
+    reset_sync_stats_for_test();
+    set_layer(first, 10);
+    expect(hits(3, 10, boxes[0]) && hits(3, 8, nullptr) && hits(0, 9, sphere) && hits(6, 8, boxes[1]),
+           "changing a body layer leaves compound children and nested bodies on their own layers");
+    fixed_update(dt);
+    expect_eq(sync_stats_for_test().step_body_visits, 1u, "a layer edit visits only the changed body");
+    expect(sleeper->sleeping, "an unrelated nested body stays asleep");
+
+    reset_sync_stats_for_test();
+    set_layer(child, 11);
+    expect(hits(0, 11, sphere) && hits(0, 9, nullptr) && hits(3, 10, boxes[0]) && hits(6, 8, boxes[1]),
+           "changing a child layer updates the attached shape independently");
+    fixed_update(dt);
+    expect_eq(sync_stats_for_test().step_body_visits, 1u, "a child edit visits its nearest body");
+
+    // Recursively enqueuing the inactive tail for every edit overflows the structural queue.
+    reset_sync_stats_for_test();
+    for (auto* box : boxes) set_layer(box->game_object, 12);
+    fixed_update(dt);
+    expect_eq(sync_stats_for_test().full_syncs, 0u, "nested layer edits stay incremental");
+    expect_eq(sync_stats_for_test().step_body_visits, unsigned(count), "one visit per changed body");
+    expect(hits(3 * count, 12, boxes[count - 1]) && hits(0, 11, sphere), "bulk edits preserve independent layers");
+    player::destroy_immediate(root);
+    settings().auto_sync_transforms = saved_auto_sync;
+    physics3d::shutdown();
+}
+
 void queued_fixed_inputs() {
     physics3d::shutdown();
     auto move = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
@@ -2811,6 +2891,7 @@ int main(int argc, char** argv) {
         for (int count : {6, 10, 13}) interpolation_rigs(count, true);
         return summary("physics3d_rigidbody_benchmark");
     }
+    nested_layer_changes();
     queued_fixed_inputs();
     queued_pose_inputs();
     rejected_fixed_steps();
