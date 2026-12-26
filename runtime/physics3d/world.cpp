@@ -577,10 +577,6 @@ struct World {
     uint64_t forget_pass_epoch = 0;
     uint64_t fixed_step_count = 0;
     uint64_t mb_listen_gen = 0;
-    size_t mb_listen_count = 0;
-    bool mb_listen_inited = false;
-    uint32_t last_mb_creation = 0;
-    uint32_t last_mb_next_creation = 0;
     std::array<uint32_t, 32> synced_layers{};
 };
 World world;
@@ -855,67 +851,36 @@ void refresh_listeners_for_go(GameObject* go) {
     }
 }
 
+int listener_reader;
+
 void refresh_new_monobehaviour_listeners() {
-    const uint64_t cur_mb_gen = class_generation(ClassID::MonoBehaviour);
-    if (cur_mb_gen == world.mb_listen_gen) return;
-    const uint32_t cur_next = next_object_creation();
-    if (!world.scene) {
-        world.mb_listen_gen = cur_mb_gen;
-        world.last_mb_creation = cur_next;
-        world.last_mb_next_creation = cur_next;
-        world.mb_listen_inited = false;
-        return;
-    }
-    // If no Object of any kind has been created since our last check, all MonoBehaviour
-    // generation changes were destructions only; skip taking an ObjectSnapshot entirely
-    // and keep mb_listen_count in sync so the next creation still uses the O(adds) tail scan.
-    if (world.mb_listen_inited && cur_next == world.last_mb_next_creation) {
-        const uint64_t dg = cur_mb_gen >= world.mb_listen_gen ? (cur_mb_gen - world.mb_listen_gen) : 0;
-        if (dg <= world.mb_listen_count) world.mb_listen_count -= size_t(dg);
-        else world.mb_listen_inited = false;
-        world.mb_listen_gen = cur_mb_gen;
-        return;
-    }
-    const uint64_t prev_gen = world.mb_listen_gen;
-    const size_t prev_count = world.mb_listen_count;
-    const bool was_inited = world.mb_listen_inited;
-    world.mb_listen_gen = cur_mb_gen;
-    world.last_mb_next_creation = cur_next;
+    if (class_generation(ClassID::MonoBehaviour) == world.mb_listen_gen) return;
+    if (!world.scene) return;  // Initial scene sync discovers all existing listeners.
 
-    // Single-copy snapshot (no secondary vector allocation). register_object() appends to the
-    // class vector (+1 gen, +1 size) and begin_destroy() swap-and-pops (+1 gen, -1 size), so
-    // adds = (dg + dn) / 2 and removes = (dg - dn) / 2.
-    ObjectSnapshot snap = objects_of_class_raw(ClassID::MonoBehaviour);
-    const size_t cur_count = snap.size();
-    world.mb_listen_count = cur_count;
-    world.mb_listen_inited = true;
-
-    size_t start_idx = 0;
-    if (was_inited && cur_mb_gen >= prev_gen) {
-        const int64_t dg = int64_t(cur_mb_gen - prev_gen);
-        const int64_t dn = int64_t(cur_count) - int64_t(prev_count);
-        const int64_t adds = (dg + dn) / 2;
-        const int64_t removes = (dg - dn) / 2;
-        if (adds <= 0) return;
-        if (removes == 0 && prev_count + size_t(adds) == cur_count) start_idx = prev_count;
-    }
-
-    const uint32_t cutoff = world.last_mb_creation;
-    uint32_t next_cutoff = cutoff;
+    const auto changes = drain_class_delta(ClassID::MonoBehaviour, &listener_reader);
+    world.mb_listen_gen = changes.generation;
+    g_sync_stats.listener_events += changes.events.size();
+    // A removal can invalidate earlier addresses. Validate those additions
+    // against the live registry before dereferencing. Repeated visits after
+    // address reuse or managed reclassification are idempotent.
+    bool saw_removal = false;
     constexpr uint8_t kAnyTrig = player::kPhysicsTriggerEnter3D | player::kPhysicsTriggerStay3D |
                                  player::kPhysicsTriggerExit3D;
-    const auto& objs = snap.objects();
-    for (size_t i = start_idx; i < cur_count; ++i) {
-        auto* mb = static_cast<MonoBehaviour*>(objs[i]);
-        if (!mb || mb->destroying || mb->persistent_asset || mb->creation < cutoff) continue;
-        if (mb->creation >= next_cutoff) next_cutoff = mb->creation + 1;
+    for (auto it = changes.events.rbegin(); it != changes.events.rend(); ++it) {
+        const auto [obj, added] = *it;
+        if (!added) {
+            saw_removal = true;
+            continue;
+        }
+        Object* live = saw_removal ? object_from_ptr(reinterpret_cast<intptr_t>(obj)) : obj;
+        auto* mb = fast_object_cast<MonoBehaviour>(live);
+        if (!mb || mb->destroying || mb->persistent_asset) continue;
         GameObject* go = mb->game_object;
         if (!go || !go->has_activity_observer(GameObject::kObserverPhysics3D)) continue;
         if (player::physics3d_message_mask(go) & kAnyTrig) {
             refresh_listeners_for_go(go);
         }
     }
-    world.last_mb_creation = next_cutoff;
 }
 
 void on_component_attach(Component* c) {
@@ -2233,6 +2198,9 @@ static void sync_world(bool simulate, bool force_all = false) {
     const uint64_t cur_flush = graveyard_flush_epoch();
 
     const bool had_scene = world.scene != nullptr;
+    // A query or explicit sync can run before the next fixed step. Seed
+    // established overlaps before a shape update flips its listener bit.
+    if (had_scene) refresh_new_monobehaviour_listeners();
     bool can_skip_clean = !force_all && had_scene &&
                           world.reparent_epoch == cur_reparent &&
                           world.layer_epoch == cur_layer &&
@@ -2392,10 +2360,7 @@ static void sync_world(bool simulate, bool force_all = false) {
     world.removals.collect(world.controllers);
     world.removals.flush(*world.scene);
     world.has_pending_dynamic_move = false;
-    world.mb_listen_gen = class_generation(ClassID::MonoBehaviour);
-    world.last_mb_creation = next_object_creation();
-    world.last_mb_next_creation = world.last_mb_creation;
-    world.mb_listen_inited = false;
+    if (!had_scene) world.mb_listen_gen = reset_class_delta(ClassID::MonoBehaviour, &listener_reader);
     forget_inactive_pairs();
 }
 
@@ -3688,6 +3653,7 @@ static bool pending_auto_sync(uint64_t query_layers = kAllSyncLayers) {
 static bool flush_dirty_state_bodies();
 
 static bool try_sync_structural_incremental() {
+    refresh_new_monobehaviour_listeners();
     const uint64_t cur_reparent = physics3d_reparent_generation();
     const uint64_t cur_global_structure = g_global_structure_epoch.load(std::memory_order_relaxed);
     const uint64_t cur_mesh_rev = render::Mesh::physics3d_revision();

@@ -522,8 +522,8 @@ std::atomic<uint64_t>& generation_of(ClassID id) {
     return g_class_generations[(i >= 0 && i < kGenerations) ? i : kGenerations];
 }
 
-// Per-class chronological lifecycle delta log for FindObjectsByType (typically 0..2 tracked classes:
-// MonoBehaviour and Placeholder). Protected by g_objects_mutex.
+// One bounded lifecycle queue per (class, reader). FindObjectsByType and physics
+// read MonoBehaviour changes on different schedules. Protected by g_objects_mutex.
 constexpr size_t kMaxClassDeltaEvents = 4096;
 struct ClassDeltaState {
     int32_t class_id = 0;
@@ -537,12 +537,11 @@ void record_class_delta_locked(ClassID id, Object* o, bool added) noexcept {
     if (g_class_deltas.empty()) return;
     const int32_t cid = int32_t(id);
     for (ClassDeltaState& d : g_class_deltas) {
-        if (d.class_id != cid) continue;
-        if (d.overflow) return;
+        if (d.class_id != cid || d.overflow) continue;
         if (d.events.size() >= kMaxClassDeltaEvents) {
             d.overflow = true;
             d.events.clear();
-            return;
+            continue;
         }
         try {
             d.events.emplace_back(o, added);
@@ -550,7 +549,6 @@ void record_class_delta_locked(ClassID id, Object* o, bool added) noexcept {
             d.overflow = true;
             d.events.clear();
         }
-        return;
     }
 }
 
@@ -2840,6 +2838,24 @@ HeapBytes object_table_bytes() { return object_table_memory().total(); }
 
 uint64_t class_generation(ClassID id) { return generation_of(id).load(std::memory_order_acquire); }
 
+static ClassDeltaState& class_delta_locked(ClassID id, const void* reader_tag) {
+    assert(reader_tag);
+    const int32_t cid = int32_t(id);
+    for (auto& d : g_class_deltas)
+        if (d.class_id == cid && d.reader_tag == reader_tag) return d;
+    // An uninitialized reader needs the same snapshot as an overflowed one.
+    g_class_deltas.push_back(ClassDeltaState{cid, true, reader_tag, {}});
+    return g_class_deltas.back();
+}
+
+uint64_t reset_class_delta(ClassID id, const void* reader_tag) {
+    std::lock_guard<platform::Mutex> lock(g_objects_mutex);
+    auto& d = class_delta_locked(id, reader_tag);
+    d.overflow = false;
+    d.events.clear();
+    return generation_of(id).load(std::memory_order_acquire);
+}
+
 ClassDeltaBatch drain_class_delta(ClassID id, const void* reader_tag) {
     bool full_reset = false;
     uint64_t generation = 0;
@@ -2847,35 +2863,17 @@ ClassDeltaBatch drain_class_delta(ClassID id, const void* reader_tag) {
     const bool on_main = profile::on_main();
     {
         std::lock_guard<platform::Mutex> lock(g_objects_mutex);
-        const int32_t cid = int32_t(id);
-        ClassDeltaState* found = nullptr;
-        for (ClassDeltaState& d : g_class_deltas) {
-            if (d.class_id == cid) {
-                found = &d;
-                break;
-            }
-        }
-        if (found && reader_tag) {
-            assert((!found->reader_tag || found->reader_tag == reader_tag) &&
-                   "drain_class_delta supports only one reader per ClassID");
-            found->reader_tag = reader_tag;
-        }
-        if (!found || found->overflow) {
-            if (!found) {
-                g_class_deltas.push_back(ClassDeltaState{cid, false, reader_tag, {}});
-                found = &g_class_deltas.back();
-            } else {
-                found->overflow = false;
-                found->events.clear();
-            }
+        auto& d = class_delta_locked(id, reader_tag);
+        if (d.overflow) {
             full_reset = true;
-            if (auto it = g_classes.find(cid); it != g_classes.end()) {
+            if (auto it = g_classes.find(int32_t(id)); it != g_classes.end()) {
                 events.reserve(it->second.size());
                 for (Object* o : it->second) events.emplace_back(o, true);
             }
+            d.overflow = false;
+            d.events.clear();
         } else {
-            full_reset = false;
-            events.swap(found->events);
+            events.swap(d.events);
         }
         generation = generation_of(id).load(std::memory_order_acquire);
         g_active_snapshots++;

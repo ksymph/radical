@@ -553,6 +553,45 @@ void exercise_incremental_static_triggers() {
     shutdown();
 }
 
+void exercise_listener_churn(int sync_mode) {
+    shutdown();
+    auto* zone = player::create_game_object("Zone");
+    add<BoxCollider>(zone)->is_trigger = true;
+    auto* pending = new MonoBehaviour();
+    zone->add_component(pending);
+    auto* other = player::create_game_object("Kinematic");
+    add<Rigidbody>(other)->dynamics.kinematic = true;
+    auto* box = add<BoxCollider>(other);
+    auto churn = [] {
+        for (int i = 0; i < 2100; ++i) delete new MonoBehaviour();
+    };
+    sync_transforms();
+    churn();
+    sync_transforms();
+    reset_sync_stats_for_test();
+    delete new MonoBehaviour();
+    expect(step() == 0 && sync_stats_for_test().listener_events == 2,
+           "world sync consumes the pending overflow before the first fixed step");
+    auto previous_get_class = il2cpp::il2cpp_object_get_class;
+    il2cpp::il2cpp_object_get_class = [](Il2CppObject*) { return reinterpret_cast<Il2CppClass*>(&listener); };
+    managed::bind_wrapper(pending, il2cpp::il2cpp_object_new(reinterpret_cast<Il2CppClass*>(&listener)));
+    il2cpp::il2cpp_object_get_class = previous_get_class;
+    pending->did_awake = true;
+    if (sync_mode == 1) sync_transforms();
+    if (sync_mode == 2) {
+        mark_dirty();
+        query_scene();
+    }
+    expect(step() == 1 && received(pending, "OnTriggerStay", box),
+           "late binding on an existing script seeds Stay for an established overlap");
+    other->transform()->set_position({10, 0, 0});
+    expect(step() == 1 && received(pending, "OnTriggerExit", box),
+           "late-bound listener observes separation");
+    retire_object(zone);
+    retire_object(other);
+    shutdown();
+}
+
 void exercise_listener_aware_trigger_filtering() {
     shutdown();
     settings().auto_sync_transforms = true;
@@ -572,6 +611,7 @@ void exercise_listener_aware_trigger_filtering() {
     // Sync before first fixed step, then attach a listener BEFORE the first step:
     // must still receive OnTriggerEnter on the first step (not misclassified as pre-existing overlap).
     sync_transforms();
+    for (int i = 0; i < 2100; ++i) delete new MonoBehaviour();  // exceed the lifecycle queue
     auto* pre_script = listen(trig_go);
     expect(step() == 2 && received(pre_script, "OnTriggerEnter", dyn_col) &&
                received(pre_script, "OnTriggerStay", dyn_col),
@@ -599,10 +639,22 @@ void exercise_listener_aware_trigger_filtering() {
     retire_object(decoy_mb);
     expect(step() == 0, "pure MonoBehaviour removal keeps listener delta tracking in sync");
 
+    // Exercise mixed churn. The removed address can also be reused immediately.
+    std::vector<MonoBehaviour*> idle;
+    for (int i = 0; i < 256; ++i) idle.push_back(new MonoBehaviour());
+    expect(step() == 0, "idle behaviour population");
+    reset_sync_stats_for_test();
+    delete idle.back();
+    idle.pop_back();
+    delete new MonoBehaviour();
     auto* late_script = listen(late_trig_go);
+    note_object_reclassified(late_script);
     expect(step() == 1 && !received(late_script, "OnTriggerEnter", late_dyn_col) &&
                received(late_script, "OnTriggerStay", late_dyn_col),
            "listener attached mid-overlap after prior step seeds Stay without spurious Enter");
+    expect(sync_stats_for_test().listener_events == 6,
+           "listener refresh visits only the six lifecycle events, not the idle scripts");
+    for (auto* mb : idle) delete mb;
     late_dyn_go->transform()->set_position({25.f, 0.f, 0.f});
     expect(step() == 1 && received(late_script, "OnTriggerExit", late_dyn_col),
            "late listener receives OnTriggerExit upon separation");
@@ -1197,6 +1249,7 @@ int main(int argc, char** argv) {
     exercise_dirty_rig();
     exercise_idle_simulation_skip();
     exercise_incremental_static_triggers();
+    for (int mode : {0, 1, 2}) exercise_listener_churn(mode);
     exercise_listener_aware_trigger_filtering();
     exercise_stationary_controller_static_trigger_lifecycle();
     exercise_in_place_child_collider_triggers();
