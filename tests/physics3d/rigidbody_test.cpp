@@ -1096,6 +1096,123 @@ void nested_layer_changes() {
     physics3d::shutdown();
 }
 
+// Rebuilding an actor or changing the live set must preserve queued inputs
+// without resubmitting every idle actor in an unrelated hierarchy.
+void membership_churn(bool benchmark) {
+    physics3d::shutdown();
+    const int count = benchmark ? 512 : 64;
+    Dynamics d;
+    d.kinematic = true;
+    d.use_gravity = false;
+    auto* root = player::create_game_object("Root");
+    auto add = [&](int i) {
+        auto* go = player::create_game_object("Body");
+        go->transform()->set_parent(root->transform(), false);
+        go->transform()->set_local_position({3.f * i, 0, 0});
+        auto* body = Rigidbody::create_managed(d);
+        go->add_component(body);
+        return body;
+    };
+    auto* toggled = add(0);
+    auto* removed = add(1);
+    for (int i = 2; i < count; ++i) add(i);
+    auto* moved = add(count);
+    fixed_update(dt);
+    fixed_update(dt);
+    auto move = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&)");
+    if (!move) return;
+    const Vector3 target{3.f * count, 2, 0};
+    move(reinterpret_cast<Il2CppObject*>(&moved), &target);
+    reset_sync_stats_for_test();
+    player::destroy_immediate(removed->game_object);
+    auto* added = add(count + 1);
+    move(reinterpret_cast<Il2CppObject*>(&added), &target);
+    fixed_update(dt);
+    expect_eq(sync_stats_for_test().step_body_visits, 2u, "spawn and retirement preserve only pending inputs");
+    expect_near(moved->transform()->position().y, 2, 1e-5, "registry swap preserves a pending move");
+    expect_near(added->transform()->position().y, 2, 1e-5, "new actor consumes its initial move");
+    reset_sync_stats_for_test();
+    player::set_active(toggled->game_object, false);
+    fixed_update(dt);
+    expect_eq(sync_stats_for_test().step_body_visits, 0u, "disable leaves idle bodies alone");
+    expect_near(moved->velocity.linear.y, 0, 1e-5, "membership churn retains kinematic velocity cleanup");
+    reset_sync_stats_for_test();
+    player::set_active(toggled->game_object, true);
+    fixed_update(dt);
+    expect_eq(sync_stats_for_test().step_body_visits, 1u, "reactivate visits one actor");
+    if (benchmark) {
+        using Clock = std::chrono::steady_clock;
+        constexpr int n = 2000;
+        auto start = Clock::now();
+        for (int i = 0; i < n; ++i) {
+            player::set_active(toggled->game_object, (i & 1) != 0);
+            fixed_update(dt);
+        }
+        auto elapsed = std::chrono::duration<double, std::micro>(Clock::now() - start);
+        std::printf("%d idle actors, one toggle per step: %.3f us\n", count, elapsed.count() / n);
+    }
+    player::destroy_immediate(root);
+    physics3d::shutdown();
+}
+
+void query_during_membership_change() {
+    physics3d::shutdown();
+    auto move = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
+        "UnityEngine.Rigidbody::MovePosition_Injected(UnityEngine.Vector3&)");
+    if (!move) return;
+    const bool saved = settings().auto_sync_transforms;
+    settings().auto_sync_transforms = false;
+    Dynamics d;
+    d.kinematic = true;
+    d.use_gravity = false;
+    auto* a = player::create_game_object("Toggled");
+    auto* rb = Rigidbody::create_managed(d);
+    a->add_component(rb);
+    auto* b = player::create_game_object("Queried");
+    d.kinematic = false;
+    auto* dynamic = Rigidbody::create_managed(d);
+    b->add_component(dynamic);
+    auto* box = component<BoxCollider>(b);
+    fixed_update(dt);
+    fixed_update(dt);
+    auto move_and_query = [&](float x) {
+        Vector3 target{x, 0, 0};
+        move(reinterpret_cast<Il2CppObject*>(&dynamic), &target);
+        auto hit = query_scene()->raycast({x, 0, -3}, {0, 0, 1}, 6);
+        expect(hit && hit->collider == box->creation, "query publishes dynamic move despite partial membership");
+    };
+    player::set_active(a, false);
+    move_and_query(5);
+    player::set_active(a, true);
+    Vector3 pos{0, 2, 0};
+    move(reinterpret_cast<Il2CppObject*>(&rb), &pos);
+    fixed_update(dt);
+    expect_near(a->transform()->position().y, 2, 1e-5, "reactivation after query keeps the surviving actor bound");
+    expect(!rb->move_position && rb->velocity.linear.y > 0, "surviving kinematic target consumed once");
+    player::set_active(a, false);
+    fixed_update(dt);
+    player::set_active(a, true);
+    move_and_query(10);
+    fixed_update(dt);
+    reset_sync_stats_for_test();
+    fixed_update(dt);
+    expect(!sync_stats_for_test().full_syncs, "partial query slots recover without repeated full sync");
+    pos.y = 4;
+    move(reinterpret_cast<Il2CppObject*>(&rb), &pos);
+    fixed_update(dt);
+    expect(rb->velocity.linear.y > 0, "moving before deactivation");
+    player::set_active(a, false);
+    fixed_update(dt);
+    player::set_active(a, true);
+    fixed_update(dt);
+    expect_near(rb->velocity.linear.y, 0, 1e-5, "fresh kinematic actor clears velocity after reactivation");
+    player::destroy_immediate(b);
+    player::destroy_immediate(a);
+    settings().auto_sync_transforms = saved;
+    physics3d::shutdown();
+}
+
 void queued_fixed_inputs() {
     physics3d::shutdown();
     auto move = test_icall<void (*)(Il2CppObject*, const Vector3*)>(
@@ -2888,10 +3005,13 @@ void in_place_review_regressions() {
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--benchmark") {
+        membership_churn(true);
         for (int count : {6, 10, 13}) interpolation_rigs(count, true);
         return summary("physics3d_rigidbody_benchmark");
     }
     nested_layer_changes();
+    membership_churn(false);
+    query_during_membership_change();
     queued_fixed_inputs();
     queued_pose_inputs();
     rejected_fixed_steps();
