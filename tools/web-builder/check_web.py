@@ -46,13 +46,24 @@ def exercise(page, url, game, output):
         window.savedVpk = await root.getFileHandle(suggestedName, {create: true});
         return window.savedVpk;
     }""")
+    errors = []
+    page.on("pageerror", errors.append)
     page.goto(url, wait_until="domcontentloaded")
-    page.wait_for_function("document.querySelector('#heading').textContent === 'Build your VPK'")
+    deadline = time.monotonic() + 30
+    while page.locator("#heading").text_content() != "Build your VPK":
+        if errors:
+            raise RuntimeError(str(errors[0]))
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Browser builder did not initialize")
+        page.wait_for_timeout(250)
     page.locator("#dir-input").set_input_files(str(game))
     start = time.monotonic()
+    save_requested = False
     last = None
     while time.monotonic() - start < 2400:
         page.wait_for_timeout(1000)
+        if errors:
+            raise RuntimeError(str(errors[0]))
         heading, status, step = page.evaluate(
             "['heading','status','step'].map(id => document.getElementById(id).textContent)")
         if (heading, step) != last:
@@ -60,7 +71,8 @@ def exercise(page, url, game, output):
             last = heading, step
         if heading in ("Build failed", "Check your game folder") or page.locator("#status.err").count():
             raise RuntimeError(status + "\n" + page.locator("#log").text_content())
-        if heading == "Ready to save":
+        if heading == "Ready to save" and not save_requested:
+            save_requested = True
             page.locator("#save").click()
         if heading == "VPK saved":
             break

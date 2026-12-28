@@ -71,6 +71,8 @@ def stage(port, dest, base=None):
     if base:
         if not parsed.is_mono:
             raise ValueError("IL2CPP needs a port-specific Rewind browser adapter")
+        if not settings.get("packageName"):
+            raise ValueError("Set packageName in web/config.json to stage a VPK builder")
         config["packageName"] = settings["packageName"]
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dest.parent) as scratch:

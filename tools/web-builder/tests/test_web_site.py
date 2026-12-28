@@ -51,6 +51,11 @@ class WebSite(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             stage_port.stage(self.root, self.site)
 
+    def test_builder_requires_package_name(self):
+        (self.web / 'config.json').unlink()
+        with self.assertRaisesRegex(ValueError, 'packageName'):
+            stage_port.stage(self.root, self.site, self.root / 'base')
+
     def test_il2cpp_checker(self):
         self.game = {'binary': 'GameAssembly.dll',
                      'metadata': 'X_Data/il2cpp_data/Metadata/global-metadata.dat',

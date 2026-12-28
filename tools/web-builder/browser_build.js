@@ -66,11 +66,12 @@ export async function writeGamePackage(target, {
 }) {
   const entries = [...base.vpkEntries, ...outputs, ...gameFiles];
   if (ebootBytes !== undefined) {
-    if (!ebootBytes?.byteLength) throw new Error('Missing compiled eboot.bin bytes.');
     entries.unshift(['eboot.bin', ebootBytes]);
   }
   const baseStart = ebootBytes === undefined ? 0 : 1;
   validatePackage(entries);
+  const [, executable] = entries.find(([name]) => name.toLowerCase() === 'eboot.bin');
+  if (!(executable?.byteLength ?? executable?.size)) throw new Error('Missing compiled eboot.bin bytes.');
 
   const index = 'cg/cg-programs.txt';
   const manifest = await readBase(index);
@@ -85,7 +86,8 @@ export async function writeGamePackage(target, {
     if (path !== index && !shaders.has(path)) throw new Error('Missing declared shader ' + path);
   }
   for (const [i, [name, path]] of base.vpkEntries.entries()) {
-    const bytes = path === index ? manifest : await readBase(path);
+    const source = path === index ? manifest : await readBase(path);
+    const bytes = source instanceof ArrayBuffer ? new Uint8Array(source) : source;
     if (!bytes) throw new Error('Missing verified base file ' + path);
     if (shaders.has(path) && (!bytes.byteLength || bytes.byteLength > (256 << 10)
       || bytes.includes(0) || !new TextDecoder().decode(bytes).trim())) {

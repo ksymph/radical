@@ -138,3 +138,7 @@ const unopened = { createWritable: () => assert.fail('invalid package opened the
 await assert.rejects(writeGamePackage(unopened, { ...specGame, parseCg: () => new Set() }), /undeclared/);
 await assert.rejects(writeGamePackage(unopened, { ...specGame, readBase: () => Uint8Array.of(0) }), /Invalid Cg/);
 await assert.rejects(writeGamePackage(unopened, { ...specGame, gameFiles: [['DATA/SCENES', a]] }), /Duplicate/);
+await writeGamePackage(sink, { ...specGame, readBase: () => Uint8Array.of(70).buffer });
+await assert.rejects(writeGamePackage(unopened, {
+  ...specGame, ebootBytes: undefined, outputs: [['eboot.bin', new Uint8Array()]],
+}), /Missing compiled/);
