@@ -35,27 +35,11 @@ Include the gate table, route rationale, and any expected DIFFs in the PR. A red
 
 ## Engine fixes from ports
 
-When the [port workflow](port-workflow.md) exposes a Radical bug, open a focused PR against [xob0t/radical](https://github.com/xob0t/radical)'s `main`. Check the target repository explicitly when working from a fork. Keep game-specific fixes and routes in the port and link the two PRs. A maintainer should be able to reproduce the failure without the game, its saves or your local checkout.
+Open shared fixes against [xob0t/radical](https://github.com/xob0t/radical) on `main`. Keep game-specific changes in the port and cross-link related PRs. Give reviewers a way to reproduce the bug without owning the game.
 
-1. **Reduce the failure.** Identify the first differing operation and write the smallest failing test using original code and synthetic inputs. For example, reduce a dropped menu press to the pad connection, press, latch and release sequence. Assert the observed transition count. Remove game classes, private paths, extracted assets and generated code.
-2. **Establish the expected result.** For a Unity behavior difference, add a [conformance probe](conformance.md#adding-a-probe) and record the golden in Unity. See the [animation curve probe](../tests/conformance/unity/Assets/Conformance/Probes/AnimationCurveProbe.cs), [case](../tests/conformance/cases/animation-curve.json) and [golden](../tests/conformance/goldens/animation-curve.txt). For an engine-only invariant, use a focused native or tooling test. For hardware-only faults, provide a minimal probe with expected readings and the target that reproduced it.
-3. **Run the same test twice.** Apply the test alone to the base and show the failing assertion. Apply the fix and show the pass. Include prerequisites and commands from the repository root. Identify any required probe player, SDK, feature flags or hardware. `conformance.py check` verifies the case inventory. Only a run of the case verifies behavior. Report skipped tests explicitly.
-4. **Check scope.** Look for sibling callers, run the [appropriate gate](#pr-policy) and report intentional differences. If a required registered game or device is unavailable, identify the missing coverage for the integration owner. Keep the independent regression runnable.
+Reduce the first difference to a small test with synthetic inputs. A missed menu press, for example, might only need a simulated pad and a few input events. For a Unity behavior difference, add a [conformance probe](conformance.md#adding-a-probe) with a Unity-recorded golden. For a device-only issue, a small hardware probe with expected readings may be the clearest demonstration.
 
-For example, run the [native input test](../tests/input/input_test.cpp) on Windows with the [PC toolchain](../AGENTS.md#build-and-run) and no game install.
-
-```sh
-cmake -G Ninja -B build
-cmake --build build --target radical_input_test
-ctest --test-dir build -R "^input$" --no-tests=error --output-on-failure
-```
-
-### Include in the PR
-
-- **Failure and cause** - expected behavior, actual behavior, affected platforms and the first differing operation.
-- **Reproduce without the game** - test name, prerequisites, exact commands and the failing base and passing fixed results.
-- **Scope and checks** - why the fix belongs in Radical, other affected callers, gate table, limitations and any port PR.
-- **Port evidence** - optional route and observations for people who own the game. Keep the reviewer's primary check independent of that route.
+Include the command to run the test, any prerequisites, and what failed before the fix and passed afterward. Report the [relevant gate results](#pr-policy) and any coverage gaps. The port's gameplay observations can help explain the impact.
 
 ## Checks without game runs
 
