@@ -76,7 +76,9 @@ namespace Radical.Fmod
         int effectiveMixerBusId, eventBusId;
         bool eventBusTried;
         int[] trackBusIds;
+        int lastEventBusParent = -1;
         float lastEventBusGain = -1f, lastEventBusPost = -1f;
+        int[] lastTrackBusParent;
         float[] lastTrackBusPost;
         float[] parameters = new float[0];
         bool[] active = new bool[0];
@@ -89,13 +91,19 @@ namespace Radical.Fmod
         readonly List<FmodInstance> children = new List<FmodInstance>();
         readonly List<int> childGenerations = new List<int>(), childPlacements = new List<int>();
         FmodSnapshotUse ownSnapshot;
-        float randomDb, randomPitch;
+        int activeSnapshotCount;
+        float randomDb, randomGain = 1f, randomPitch;
+        float cachedMetricDb = float.NaN, cachedMetricLinearDb = 1f;
+        bool spatialValid;
+        Vector3 spatialListenerPos, spatialPos;
+        float spatialMin, spatialMax, spatialGain, spatialPan, spatialDist;
         double startDsp, fadeStart, fadeEnd, pendingStartPos, lastEnvDsp, pausedAtDsp;
         float silentFor, stoppingFor, attackElapsed;
 
         readonly double[] segmentDsp = new double[8], segmentPos = new double[8];
         int segments;
         double planDsp, planPos;
+        int nextEdgeIndex = -1;
         double lastCallbackPos = -1.0;
         bool hasCallbackPos;
         double jumpTo = -1;
@@ -305,6 +313,7 @@ namespace Radical.Fmod
 
         internal void Reset(FmodEvent ev)
         {
+            if (ev != null && !ev.CapabilitiesReady) FmodRuntime.EnsureEventCapabilities(ev);
             Event = ev;
             State = STOPPED;
             Position = Vector3.zero;
@@ -354,6 +363,14 @@ namespace Radical.Fmod
             childGenerations.Clear();
             childPlacements.Clear();
             ownSnapshot = null;
+            activeSnapshotCount = 0;
+            randomDb = 0f;
+            randomGain = 1f;
+            randomPitch = 0f;
+            cachedMetricDb = float.NaN;
+            cachedMetricLinearDb = 1f;
+            spatialValid = false;
+            nextEdgeIndex = -1;
             ReleaseDynamicBuses();
             effectiveMixerBusId = 0;
             localGain = routedLocalGain = routedLocalGainBase = effectiveBusGain = effectiveBelowBusGain = 1f;
@@ -376,25 +393,33 @@ namespace Radical.Fmod
 
         void ReleaseDynamicBuses()
         {
+            Exception firstError = null;
             if (trackBusIds != null)
             {
                 for (int i = 0; i < trackBusIds.Length; i++)
                 {
-                    if (trackBusIds[i] > 0)
-                    {
-                        FmodRuntime.ReleaseDynamicBus(trackBusIds[i]);
-                        trackBusIds[i] = 0;
-                    }
+                    int id = trackBusIds[i];
+                    trackBusIds[i] = 0;
                     if (lastTrackBusPost != null && i < lastTrackBusPost.Length) lastTrackBusPost[i] = -1f;
+                    if (lastTrackBusParent != null && i < lastTrackBusParent.Length) lastTrackBusParent[i] = -1;
+                    if (id > 0)
+                    {
+                        try { FmodRuntime.ReleaseDynamicBus(id); }
+                        catch (Exception ex) { if (firstError == null) firstError = ex; }
+                    }
                 }
             }
-            if (eventBusId > 0)
-            {
-                FmodRuntime.ReleaseDynamicBus(eventBusId);
-                eventBusId = 0;
-            }
+            int evId = eventBusId;
+            eventBusId = 0;
             eventBusTried = false;
+            lastEventBusParent = -1;
             lastEventBusGain = lastEventBusPost = -1f;
+            if (evId > 0)
+            {
+                try { FmodRuntime.ReleaseDynamicBus(evId); }
+                catch (Exception ex) { if (firstError == null) firstError = ex; }
+            }
+            if (firstError != null) throw firstError;
         }
 
         // ------------------------------------------------------------ parameters
@@ -861,33 +886,57 @@ namespace Radical.Fmod
         internal static bool ReconcileStandby(FmodEvent ev)
         {
             if (ev == null || !UseStandbyCap(ev)) return false;
+            return ReconcileStandby(ev, AudioSettings.dspTime);
+        }
+
+        internal static bool ReconcileStandby(FmodEvent ev, double now)
+        {
+            if (ev == null || !UseStandbyCap(ev)) return false;
             int maxActive = FmodRuntime.EffectiveMaxActiveInstances(ev);
             if (maxActive <= 0) return false;
             int standbyCount = 0;
+            int activeCount = 0;
             for (int i = 0; i < ev.Playing.Count; i++)
-                if (ev.Playing[i].standby && ev.Playing[i].State == PLAYING) standbyCount++;
-            if (standbyCount == 0) return false;
-
-            while (CountActivePlaying(ev, null) < maxActive)
             {
-                if (!PromoteStandby(ev)) break;
-            }
-            if (HasEligibleStandby(ev))
-            {
-                double now = AudioSettings.dspTime;
-                while (HasEligibleStandby(ev))
+                FmodInstance inst = ev.Playing[i];
+                if (inst.standby)
                 {
-                    FmodInstance victim = FindInactiveActiveSlot(ev, null, now);
-                    if (victim == null) break;
-                    FmodInstance best = PickBestStandby(ev, true);
-                    if (best == null) break;
-                    bool wasAudibilitySwap = !victim.WantsPause();
-                    // Promote `best` BEFORE demoting `victim` so standby queue trimming can never evict `best`.
-                    ActivateStandby(best);
-                    victim.DemoteToStandby();
-                    if (wasAudibilitySwap) ev.LastAudibilitySwapDsp = now;
+                    if (inst.State == PLAYING) standbyCount++;
+                }
+                else if (inst.State == PLAYING)
+                {
+                    if (!inst.pendingStart || inst.skipCooldown) activeCount++;
+                }
+                else if (inst.State == STOPPING)
+                {
+                    if (inst.voices.Count > 0 || inst.LiveChildren() > 0) activeCount++;
                 }
             }
+            if (standbyCount == 0) return false;
+
+            bool changed = false;
+            if (activeCount < maxActive)
+            {
+                while (CountActivePlaying(ev, null) < maxActive)
+                {
+                    if (!PromoteStandby(ev)) break;
+                    changed = true;
+                }
+            }
+            while (HasEligibleStandby(ev))
+            {
+                FmodInstance victim = FindInactiveActiveSlot(ev, null, now);
+                if (victim == null) break;
+                FmodInstance best = PickBestStandby(ev, true);
+                if (best == null) break;
+                bool wasAudibilitySwap = !victim.WantsPause();
+                // Promote `best` BEFORE demoting `victim` so standby queue trimming can never evict `best`.
+                ActivateStandby(best);
+                victim.DemoteToStandby();
+                if (wasAudibilitySwap) ev.LastAudibilitySwapDsp = now;
+                changed = true;
+            }
+            if (!changed) return true;
             for (int i = 0; i < ev.Playing.Count; i++)
                 if (ev.Playing[i].standby && ev.Playing[i].State == PLAYING) return true;
             return false;
@@ -947,6 +996,7 @@ namespace Radical.Fmod
             }
             FmodRuntime.LoadClips(Event);
             randomDb = -Random01() * data.volumeRandom;
+            randomGain = FmodRuntime.Decibels(randomDb);
             randomPitch = RandomCentered(data.pitchRandom);
             started = true;
             pendingStart = false;
@@ -969,7 +1019,7 @@ namespace Radical.Fmod
             hasCallbackPos = true;
             lastCallbackPos = position - 1.0;
             effectivePaused = WantsPause();
-            if (effectivePaused) planPos = position;
+            if (effectivePaused) { planPos = position; nextEdgeIndex = -1; }
             else
             {
                 hasRunPlayback = true;
@@ -1156,6 +1206,7 @@ namespace Radical.Fmod
             }
             FmodRuntime.LoadClips(Event);
             randomDb = -Random01() * data.volumeRandom;
+            randomGain = FmodRuntime.Decibels(randomDb);
             randomPitch = RandomCentered(data.pitchRandom);
             startDsp = now;
             lastEnvDsp = now;
@@ -1171,6 +1222,7 @@ namespace Radical.Fmod
             if (effectivePaused)
             {
                 planPos = pos;
+                nextEdgeIndex = -1;
                 return true;
             }
             hasRunPlayback = true;
@@ -1179,6 +1231,7 @@ namespace Radical.Fmod
             segmentPos[0] = pos;
             planDsp = now;
             planPos = pos;
+            nextEdgeIndex = -1;
             landed = true;
             includeStart = true;
             timelineDone = false;
@@ -1202,6 +1255,7 @@ namespace Radical.Fmod
             if (effectivePaused)
             {
                 planPos = position;
+                nextEdgeIndex = -1;
                 soughtWhilePaused = true;
                 return;
             }
@@ -1223,6 +1277,7 @@ namespace Radical.Fmod
             segmentPos[0] = position;
             planDsp = now;
             planPos = position;
+            nextEdgeIndex = -1;
             landed = true;
             includeStart = atStart;
             timelineDone = false;
@@ -1362,6 +1417,7 @@ namespace Radical.Fmod
             FmodRuntime.Snapshots.Remove(snapshotUses[placement]);
             FmodRuntime.BusesDirty = true;
             snapshotUses[placement] = null;
+            if (activeSnapshotCount > 0) activeSnapshotCount--;
         }
 
         bool IsShortNonStreamingOneshot(int placement)
@@ -1491,7 +1547,16 @@ namespace Radical.Fmod
                     }
                 }
             }
-            float linearDb = FmodRuntime.Decibels(db);
+            float linearDb;
+            if (db == cachedMetricDb) linearDb = cachedMetricLinearDb;
+            else
+            {
+                linearDb = FmodRuntime.Decibels(db);
+                cachedMetricDb = db;
+                cachedMetricLinearDb = linearDb;
+            }
+            bool tapped = TappedBusAudible();
+            float effectiveGain = tapped && gain < routedLocalGain ? routedLocalGain : gain;
             compareVol = compareGain * fadeOutAuto * linearDb / FmodRuntime.VoiceHeadroom;
             fadingOut = IsFadingOut;
 
@@ -1505,26 +1570,36 @@ namespace Radical.Fmod
             if (attack > 0f) env *= Mathf.Clamp01((float)(now - attackStartDsp) / attack);
             if (fadeInEnd > 0 && now < fadeInEnd)
                 env *= Mathf.Clamp01((float)(1.0 - (fadeInEnd - now) / Math.Max(1e-4, fadeInEnd - attackStartDsp)));
-            preHeadroomAudible = gain * env * linearDb;
+            preHeadroomAudible = effectiveGain * env * linearDb;
         }
 
-        bool CanRevive(double now)
+        bool CanRevive(double now, int frame)
         {
             int voiceCap = InstanceVoiceCap();
             if (stolenTick > 0)
             {
                 if (stolenTick == FmodRuntime.TickSerial) return false;
             }
-            else if (stolenTick == 0 && stolenFrame == Time.frameCount && Math.Abs(now - stolenDsp) < 1e-6)
+            else if (stolenTick == 0 && stolenFrame == frame && Math.Abs(now - stolenDsp) < 1e-6)
             {
                 return false;
             }
+            FmodPlacementData[] placements = Event.Data.placements;
+            bool fadingOut = IsFadingOut;
+            int tier = FmodRuntime.ComputeStealTier(IsMusic, IsEnvironment, IsPlayerFeedback, fadingOut);
+            if (Event.AllPlacementsStream)
+            {
+                if (StreamReviveBlocked(now)) return false;
+                if ((voiceCap == 0 || voices.Count < voiceCap) &&
+                    FmodRuntime.IsRevivalBlockedByPool(true, IsEnvironment, tier))
+                    return false;
+            }
             double evalNow = segments > 0 && segmentDsp[segments - 1] > now ? segmentDsp[segments - 1] : now;
             double cursor = Cursor(evalNow);
-            FmodPlacementData[] placements = Event.Data.placements;
             bool anyMissing = false;
             for (int i = 0; i < placements.Length; i++)
             {
+                if (!placementState[i].Triggered) continue;
                 if (!IsPlacementLiveForRevive(i, evalNow) || !IsRevivable(i) || HasVoice(i)) continue;
                 FmodPlacementData p = placements[i];
                 bool async = p.async || p.sheet;
@@ -1552,7 +1627,8 @@ namespace Radical.Fmod
                     if (!async && !loop && clipData.samples > 0 && clipData.rate > 0)
                     {
                         double clipOffset = Math.Max(0, offset - placementState[i].OriginOffset);
-                        float ratio = Mathf.Pow(2f, (placementState[i].Pitch + randomPitch + Event.Data.pitch) / 12f) * Pitch;
+                        float pitchKey = placementState[i].Pitch + randomPitch + Event.Data.pitch;
+                        float ratio = (pitchKey == 0f ? 1f : Mathf.Pow(2f, pitchKey / 12f)) * Pitch;
                         long sample = (long)((clipOffset * ratio + placementState[i].Trim) * clipData.rate / Rate);
                         if (placementState[i].StartOffset > 0f)
                             sample += (long)(clipData.samples * Mathf.Clamp(placementState[i].StartOffset, 0f, 100f) / 100f);
@@ -1572,26 +1648,28 @@ namespace Radical.Fmod
                 }
                 anyMissing = true;
                 if (stream && StreamReviveBlocked(now)) continue;
+                if (stream && (voiceCap == 0 || voices.Count < voiceCap) &&
+                    FmodRuntime.IsRevivalBlockedByPool(true, IsEnvironment, tier))
+                    continue;
                 float estGain, preAudible;
-                bool fadingOut;
+                bool metricFadingOut;
                 VoiceRequestMetrics(i, now, spawnDsp, db, attack, placementState[i].AttackStartDsp, placementState[i].FadeInEnd,
-                                    out estGain, out preAudible, out fadingOut);
+                                    out estGain, out preAudible, out metricFadingOut);
                 if (preAudible <= MinAudibleGain) continue;
-                int tier = FmodRuntime.ComputeStealTier(IsMusic, IsEnvironment, IsPlayerFeedback, fadingOut);
                 int concurrent = voiceCap > 0 ? CountConcurrentActiveVoices(now, spawnDsp) : voices.Count;
                 bool releasesStream = !stream;
                 if (voiceCap > 0 && concurrent >= voiceCap)
                 {
                     FmodVoice replaceLocal;
                     bool replaceFading, blockedByStreamCap;
-                    if (!TryPickLocalReplacement(now, spawnDsp, estGain, fadingOut, stream, tier, true, out replaceLocal, out replaceFading, out blockedByStreamCap))
+                    if (!TryPickLocalReplacement(now, spawnDsp, estGain, metricFadingOut, stream, tier, true, out replaceLocal, out replaceFading, out blockedByStreamCap))
                         continue;
                     bool envStream = stream && IsEnvironment;
                     releasesStream = !stream || (envStream ? replaceLocal.EnvStream : replaceLocal.Stream);
                 }
                 bool firstAudibility = !hasPlayedAnyVoice && concurrent == 0;
                 if (!FmodRuntime.ShouldShedByOpenBudget(now, tier, IsPlayerFeedback, true, concurrent, firstAudibility) &&
-                    (releasesStream || FmodRuntime.CanAllocate(stream, IsEnvironment, tier, estGain, true)))
+                    (releasesStream || FmodRuntime.CanAllocate(stream, IsEnvironment, tier, estGain, true, null, now)))
                     return true;
             }
             if (!anyMissing) needsRevive = false;
@@ -1647,12 +1725,16 @@ namespace Radical.Fmod
 
         internal bool Update(double now)
         {
-            return Update(now, Time.unscaledDeltaTime);
+            return Update(now, Time.unscaledDeltaTime, Time.frameCount);
         }
 
         internal bool Update(double now, float dt)
         {
-            int frame = Time.frameCount;
+            return Update(now, dt, Time.frameCount);
+        }
+
+        internal bool Update(double now, float dt, int frame)
+        {
             float stepDt = (dt > 0f && LastTickFrame != frame) ? dt : 0f;
             dirty = false;
             lastStateRevision = FmodRuntime.StateRevision;
@@ -1667,13 +1749,14 @@ namespace Radical.Fmod
                 if (effectivePaused) return true;
             }
             bool wanted = WantsPause();
-            if (wanted == effectivePaused) return effectivePaused || Advance(now, stepDt);
+            if (wanted == effectivePaused) return effectivePaused || Advance(now, stepDt, frame);
             effectivePaused = wanted;
             if (wanted)
             {
                 hasRunPlayback = true;
                 pausedAtDsp = now;
                 planPos = Cursor(now);
+                nextEdgeIndex = -1;
                 SavePauseState(now);
                 StopEverything();
                 if (UseStandbyCap(Event))
@@ -1703,7 +1786,7 @@ namespace Radical.Fmod
                     attackElapsed = 0f;
                 }
                 ResetTimeline(now, planPos, true);
-                return Advance(now, stepDt);
+                return Advance(now, stepDt, frame);
             }
 
             ShiftPausedPlacementTimers(now);
@@ -1711,7 +1794,7 @@ namespace Radical.Fmod
             // expired fade, leaving the outer update to schedule voices on a stopped instance.
             ResetTimeline(now, planPos, false);
             resuming = true;
-            try { return Advance(now, stepDt); }
+            try { return Advance(now, stepDt, frame); }
             finally
             {
                 resuming = false;
@@ -1842,50 +1925,64 @@ namespace Radical.Fmod
                 bool shedByBudget;
                 FmodVoice voice = FmodRuntime.Allocate(stream, IsEnvironment, tier, requestGain, false, IsPlayerFeedback, voices.Count, !hasPlayedAnyVoice && voices.Count == 0, out shedByBudget, this);
                 if (voice == null) continue;
-                voice.Owner = this;
-                voice.Placement = saved.Placement;
-                voice.Occurrence = placementState[saved.Placement].Epoch;
-                voice.LeafInstrument = saved.LeafInstrument;
-                voice.Trim = saved.Trim;
-                voice.StartOffset = saved.StartOffset;
-                int targetBus = 0;
-                int tdIdx = -1;
-                if (FmodRuntime.BusDspAvailable)
+                int createdTrackBus = -1;
+                try
                 {
-                    int trackBus = where.trackDynamics >= 0 ? EnsureTrackBus(where.trackDynamics) : 0;
-                    if (trackBus > 0) { targetBus = trackBus; tdIdx = where.trackDynamics; }
-                    else if (eventBusId > 0) targetBus = eventBusId;
-                    else if (effectiveMixerBusId > 0) targetBus = effectiveMixerBusId;
+                    int targetBus = 0;
+                    int tdIdx = -1;
+                    if (FmodRuntime.BusDspAvailable)
+                    {
+                        bool trackCreated = false;
+                        int trackBus = where.trackDynamics >= 0 ? EnsureTrackBus(where.trackDynamics, out trackCreated) : 0;
+                        if (trackCreated) createdTrackBus = where.trackDynamics;
+                        if (trackBus > 0) { targetBus = trackBus; tdIdx = where.trackDynamics; }
+                        else if (eventBusId > 0) targetBus = eventBusId;
+                        else if (effectiveMixerBusId > 0) targetBus = effectiveMixerBusId;
+                    }
+                    voice.Owner = this;
+                    voice.Placement = saved.Placement;
+                    voice.Occurrence = placementState[saved.Placement].Epoch;
+                    voice.LeafInstrument = saved.LeafInstrument;
+                    voice.Trim = saved.Trim;
+                    voice.StartOffset = saved.StartOffset;
+                    voice.TrackDynamics = tdIdx;
+                    FmodRuntime.RouteVoice(voice, targetBus, targetBus > 0 ? FmodRuntime.VoiceHeadroom : 1f);
+                    voice.Stream = stream;
+                    voice.Sync = false;
+                    voice.Loop = false;
+                    voice.NeedPlayingPoll = true;
+                    voice.Db = saved.Db;
+                    voice.Pitch = saved.Pitch;
+                    voice.Attack = saved.Attack;
+                    voice.CachedDb = float.NaN;
+                    voice.CachedPitchKey = float.NaN;
+                    voice.AttackStartDsp = dsp - saved.AttackElapsed;
+                    voice.PlayOffset = saved.ElapsedOffset;
+                    voice.Ratio = 0f;
+                    voice.Volume = -1f;
+                    voice.Pan = 2f;
+                    voice.StartDsp = dsp;
+                    voice.EndDsp = double.MaxValue;
+                    voice.FadeOutStart = voice.FadeOutEnd = 0;
+                    voice.FadeInEnd = 0;
+                    voice.Clip = leaf.clip;
+                    AudioSource source = voice.Source;
+                    source.clip = clip;
+                    source.loop = false;
+                    source.timeSamples = (int)sample;
+                    Mix(voice, Cursor(dsp), dsp);
+                    voice.InitialRatio = voice.Ratio;
+                    if (dsp <= now + 0.005) source.Play();
+                    else source.PlayScheduled(dsp);
+                    voices.Add(voice);
+                    hasPlayedAnyVoice = true;
                 }
-                voice.TrackDynamics = tdIdx;
-                FmodRuntime.RouteVoice(voice, targetBus, targetBus > 0 ? FmodRuntime.VoiceHeadroom : 1f);
-                voice.Stream = stream;
-                voice.Sync = false;
-                voice.Loop = false;
-                voice.NeedPlayingPoll = true;
-                voice.Db = saved.Db;
-                voice.Pitch = saved.Pitch;
-                voice.Attack = saved.Attack;
-                voice.AttackStartDsp = dsp - saved.AttackElapsed;
-                voice.PlayOffset = saved.ElapsedOffset;
-                voice.Ratio = 0f;
-                voice.Volume = -1f;
-                voice.Pan = 2f;
-                voice.StartDsp = dsp;
-                voice.EndDsp = double.MaxValue;
-                voice.FadeOutStart = voice.FadeOutEnd = 0;
-                voice.FadeInEnd = 0;
-                voice.Clip = leaf.clip;
-                AudioSource source = voice.Source;
-                source.clip = clip;
-                source.loop = false;
-                source.timeSamples = (int)sample;
-                Mix(voice, Cursor(dsp), dsp);
-                voice.InitialRatio = voice.Ratio;
-                if (dsp <= now + 0.005) source.Play();
-                else source.PlayScheduled(dsp);
-                voices.Add(voice);
-                hasPlayedAnyVoice = true;
+                catch
+                {
+                    if (createdTrackBus >= 0) RollbackTrackBus(createdTrackBus);
+                    FmodRuntime.Free(voice);
+                    throw;
+                }
             }
         }
 
@@ -2028,14 +2125,16 @@ namespace Radical.Fmod
             return true;
         }
 
-        bool Advance(double now, float dt)
+        bool Advance(double now, float dt, int frame)
         {
-            if (dt > 0f) LastTickFrame = Time.frameCount;
+            if (dt > 0f) LastTickFrame = frame;
             if (!DrainElapsedSegments(now)) return false;
             float prevGain = gain, prevAudible = audibleGain, prevPan = pan;
+            int prevBusId = effectiveMixerBusId;
             ComputeGain(now);
             if (children.Count > 0 && (Math.Abs(gain - prevGain) > 1e-5f ||
-                Math.Abs(audibleGain - prevAudible) > 1e-5f || Math.Abs(pan - prevPan) > 1e-5f))
+                Math.Abs(audibleGain - prevAudible) > 1e-5f || Math.Abs(pan - prevPan) > 1e-5f ||
+                effectiveMixerBusId != prevBusId))
                 MarkChildrenDirty();
             if (fading && now >= fadeEnd)
             {
@@ -2052,7 +2151,7 @@ namespace Radical.Fmod
                 }
             }
             ReapEndedVoices(now);
-            bool audible = audibleGain > 0.0005f;
+            bool audible = audibleGain > 0.0005f || TappedBusAudible();
             if (audible)
             {
                 everAudible = true;
@@ -2086,18 +2185,18 @@ namespace Radical.Fmod
                 if (!fading)
                 {
                     needsRevive = true;
-                    if (CanRevive(now)) Revive(now);
+                    if (CanRevive(now, frame)) Revive(now);
                 }
             }
-            else if (audible && !virtualVoices && !fading && needsRevive && CanRevive(now))
+            else if (audible && !virtualVoices && !fading && needsRevive && CanRevive(now, frame))
             {
                 Revive(now);
             }
             if (!fading)
             {
                 Plan(now + (Event.Streams ? FmodRuntime.StreamLookahead : FmodRuntime.Lookahead));
-                Sheets(now);
-                Scatter(now);
+                if (Event.HasSheets) Sheets(now);
+                if (Event.HasScatter) Scatter(now);
                 if (resuming && pausedAsyncVoices.Count > 0) RestorePausedAsyncVoices(now);
             }
             if (!DrainElapsedSegments(now)) return false;
@@ -2112,7 +2211,7 @@ namespace Radical.Fmod
                     if (State == STOPPED) return false;
                 }
             }
-            UpdateSnapshots(cursor, now);
+            if (activeSnapshotCount > 0) UpdateSnapshots(cursor, now);
             for (int i = voices.Count - 1; i >= 0; i--)
             {
                 FmodVoice voice = voices[i];
@@ -2139,7 +2238,8 @@ namespace Radical.Fmod
                 double mixCursor = now >= voice.StartDsp ? cursor : Cursor(mixDsp);
                 Mix(voice, mixCursor, mixDsp);
             }
-            if (timelineDone && cursor >= Event.Data.length && voices.Count == 0 && LiveChildren() == 0 && !LoopingSheetActive())
+            if (timelineDone && cursor >= Event.Data.length && voices.Count == 0 && LiveChildren() == 0 &&
+                !(Event.HasSheets && LoopingSheetActive()))
             {
                 Finish();
                 return false;
@@ -2150,7 +2250,7 @@ namespace Radical.Fmod
         void ComputeGain(double now)
         {
             FmodEventData data = Event.Data;
-            float g = Event.Gain * Volume * FmodRuntime.Decibels(randomDb);
+            float g = Event.Gain * Volume * randomGain;
             float parentEnvelope = 1f;
             float parentFadeOut = 1f;
             float busGain = 1f;
@@ -2201,9 +2301,40 @@ namespace Radical.Fmod
                 {
                     float min = MinDistance >= 0 ? MinDistance : data.minDistance;
                     float max = MaxDistance >= 0 ? MaxDistance : data.maxDistance;
-                    g *= FmodRuntime.Spatialize(min, max, data.rolloff, Position, out pan, out distance);
+                    if (spatialValid && FmodRuntime.ListenerSet &&
+                        spatialListenerPos.x == FmodRuntime.ListenerPosition.x &&
+                        spatialListenerPos.y == FmodRuntime.ListenerPosition.y &&
+                        spatialListenerPos.z == FmodRuntime.ListenerPosition.z &&
+                        spatialPos.x == Position.x && spatialPos.y == Position.y && spatialPos.z == Position.z &&
+                        spatialMin == min && spatialMax == max)
+                    {
+                        g *= spatialGain;
+                        pan = spatialPan;
+                        distance = spatialDist;
+                    }
+                    else
+                    {
+                        float sg = FmodRuntime.Spatialize(min, max, data.rolloff, Position, out pan, out distance);
+                        g *= sg;
+                        if (FmodRuntime.ListenerSet)
+                        {
+                            spatialValid = true;
+                            spatialListenerPos = FmodRuntime.ListenerPosition;
+                            spatialPos = Position;
+                            spatialMin = min;
+                            spatialMax = max;
+                            spatialGain = sg;
+                            spatialPan = pan;
+                            spatialDist = distance;
+                        }
+                        else
+                        {
+                            spatialValid = false;
+                        }
+                    }
                 }
-                else distance = DistanceTo();
+                else if (Event.HasDistanceParam) distance = DistanceTo();
+                else distance = 0f;
                 routedLocalGainBase = g * belowBusGain;
                 localGain = g * ownEnv;
                 routedLocalGain = routedLocalGainBase * ownEnv;
@@ -2211,15 +2342,59 @@ namespace Radical.Fmod
             }
             effectiveBusGain = busGain;
             effectiveBelowBusGain = belowBusGain;
-            for (int s = 0; s < data.parameters.Length; s++)
+            if (Event.HasDistanceParam)
             {
-                FmodParameterData p = FmodRuntime.Data.parameters[data.parameters[s]];
-                if (p.distance) parameters[s] = Mathf.Clamp(distance, p.minimum, p.maximum);
+                for (int s = 0; s < data.parameters.Length; s++)
+                {
+                    FmodParameterData p = FmodRuntime.Data.parameters[data.parameters[s]];
+                    if (p.distance) parameters[s] = Mathf.Clamp(distance, p.minimum, p.maximum);
+                }
             }
             audibleGain = g;
-            compareGain = g * parentFadeOut * ownFadeOut;
+            float baseCompare = g * parentFadeOut * ownFadeOut;
+            float tappedCompare = routedLocalGainBase * ownFadeOut;
+            compareGain = TappedBusAudible() && tappedCompare > baseCompare ? tappedCompare : baseCompare;
             gain = g * parentEnvelope * ownEnv;
             SyncDynamicBuses();
+            SyncVoiceRoutes();
+        }
+
+        bool TappedBusAudible()
+        {
+            if (effectiveMixerBusId <= 0 || routedLocalGainBase <= MinAudibleGain) return false;
+            FmodInstance root = this;
+            while (root.Parent != null) root = root.Parent;
+            FmodBus b = root.Event != null ? root.Event.Bus : null;
+            while (b != null)
+            {
+                if (b.InputTapRefCount > 0) return true;
+                if (b.OwnGain <= 0f) return false;
+                if (b.TapRefCount > 0 && (b.Parent == null || b.Parent.GainBelowNativeBus > 0f))
+                    return true;
+                b = b.Parent;
+            }
+            return false;
+        }
+
+        int VoiceTargetBus(FmodVoice voice)
+        {
+            if (!FmodRuntime.BusDspAvailable) return 0;
+            if (voice.TrackDynamics >= 0 && trackBusIds != null &&
+                voice.TrackDynamics < trackBusIds.Length && trackBusIds[voice.TrackDynamics] > 0)
+                return trackBusIds[voice.TrackDynamics];
+            if (eventBusId > 0) return eventBusId;
+            return effectiveMixerBusId > 0 ? effectiveMixerBusId : 0;
+        }
+
+        void SyncVoiceRoutes()
+        {
+            if (!FmodRuntime.BusDspAvailable || voices.Count == 0) return;
+            for (int i = 0; i < voices.Count; i++)
+            {
+                FmodVoice voice = voices[i];
+                int targetBus = VoiceTargetBus(voice);
+                FmodRuntime.RouteVoice(voice, targetBus, targetBus > 0 ? FmodRuntime.VoiceHeadroom : 1f);
+            }
         }
 
         void SyncDynamicBuses()
@@ -2235,18 +2410,39 @@ namespace Radical.Fmod
                 {
                     if (!eventBusTried && voices.Count == 0)
                     {
+                        int id = FmodRuntime.AcquireDynamicBus(effectiveMixerBusId, pre, post, Event.Data.dynamics);
+                        if (id > 0)
+                        {
+                            bool sendsOk;
+                            try
+                            {
+                                sendsOk = FmodRuntime.ApplyInstanceSends(id, Event.Data.sends);
+                            }
+                            catch
+                            {
+                                try { FmodRuntime.ReleaseDynamicBus(id); } catch { }
+                                throw;
+                            }
+                            if (!sendsOk)
+                            {
+                                FmodRuntime.ReleaseDynamicBus(id);
+                                return;
+                            }
+                        }
+                        eventBusId = id;
                         eventBusTried = true;
-                        eventBusId = FmodRuntime.AcquireDynamicBus(effectiveMixerBusId, pre, post, Event.Data.dynamics);
-                        FmodRuntime.ApplyInstanceSends(eventBusId, Event.Data.sends);
+                        lastEventBusParent = effectiveMixerBusId;
                         lastEventBusGain = pre;
                         lastEventBusPost = post;
                     }
                 }
-                else if (Math.Abs(pre - lastEventBusGain) > 1e-4f || Math.Abs(post - lastEventBusPost) > 1e-4f)
+                else if (effectiveMixerBusId != lastEventBusParent ||
+                         Math.Abs(pre - lastEventBusGain) > 1e-4f || Math.Abs(post - lastEventBusPost) > 1e-4f)
                 {
+                    FmodRuntime.UpdateDynamicBus(eventBusId, effectiveMixerBusId, pre, post);
+                    lastEventBusParent = effectiveMixerBusId;
                     lastEventBusGain = pre;
                     lastEventBusPost = post;
-                    FmodRuntime.UpdateDynamicBus(eventBusId, effectiveMixerBusId, pre, post);
                 }
             }
             if (trackBusIds != null)
@@ -2260,17 +2456,19 @@ namespace Radical.Fmod
                 for (int i = 0; i < trackBusIds.Length; i++)
                 {
                     if (trackBusIds[i] <= 0) continue;
-                    if (Math.Abs(tPost - lastTrackBusPost[i]) > 1e-4f)
+                    if (lastTrackBusParent[i] != tParent || Math.Abs(tPost - lastTrackBusPost[i]) > 1e-4f)
                     {
-                        lastTrackBusPost[i] = tPost;
                         FmodRuntime.UpdateDynamicBus(trackBusIds[i], tParent, 1f, tPost);
+                        lastTrackBusParent[i] = tParent;
+                        lastTrackBusPost[i] = tPost;
                     }
                 }
             }
         }
 
-        int EnsureTrackBus(int tdIdx)
+        int EnsureTrackBus(int tdIdx, out bool created)
         {
+            created = false;
             if (!FmodRuntime.BusDspAvailable) return 0;
             FmodTrackDynamicsData[] tds = Event.Data.trackDynamics;
             if (tds == null || tdIdx < 0 || tdIdx >= tds.Length) return 0;
@@ -2280,8 +2478,13 @@ namespace Radical.Fmod
             if (trackBusIds == null || trackBusIds.Length != tds.Length)
             {
                 trackBusIds = new int[tds.Length];
+                lastTrackBusParent = new int[tds.Length];
                 lastTrackBusPost = new float[tds.Length];
-                for (int i = 0; i < lastTrackBusPost.Length; i++) lastTrackBusPost[i] = -1f;
+                for (int i = 0; i < lastTrackBusPost.Length; i++)
+                {
+                    lastTrackBusParent[i] = -1;
+                    lastTrackBusPost[i] = -1f;
+                }
             }
             if (trackBusIds[tdIdx] <= 0)
             {
@@ -2291,11 +2494,44 @@ namespace Radical.Fmod
                     : (effectiveMixerBusId > 0
                         ? routedLocalGain
                         : (FmodRuntime.VoiceHeadroom > 0f ? gain / FmodRuntime.VoiceHeadroom : 0f));
-                trackBusIds[tdIdx] = FmodRuntime.AcquireDynamicBus(tParent, 1f, tPost, tds[tdIdx].dynamics);
-                FmodRuntime.ApplyInstanceSends(trackBusIds[tdIdx], tds[tdIdx].sends);
+                int id = FmodRuntime.AcquireDynamicBus(tParent, 1f, tPost, tds[tdIdx].dynamics);
+                if (id > 0)
+                {
+                    bool sendsOk;
+                    try
+                    {
+                        sendsOk = FmodRuntime.ApplyInstanceSends(id, tds[tdIdx].sends);
+                    }
+                    catch
+                    {
+                        try { FmodRuntime.ReleaseDynamicBus(id); } catch { }
+                        throw;
+                    }
+                    if (!sendsOk)
+                    {
+                        FmodRuntime.ReleaseDynamicBus(id);
+                        return 0;
+                    }
+                }
+                trackBusIds[tdIdx] = id;
+                lastTrackBusParent[tdIdx] = tParent;
                 lastTrackBusPost[tdIdx] = tPost;
+                created = id > 0;
             }
             return trackBusIds[tdIdx];
+        }
+
+        void RollbackTrackBus(int tdIdx)
+        {
+            if (trackBusIds == null || tdIdx < 0 || tdIdx >= trackBusIds.Length) return;
+            int id = trackBusIds[tdIdx];
+            trackBusIds[tdIdx] = 0;
+            if (lastTrackBusPost != null && tdIdx < lastTrackBusPost.Length) lastTrackBusPost[tdIdx] = -1f;
+            if (lastTrackBusParent != null && tdIdx < lastTrackBusParent.Length) lastTrackBusParent[tdIdx] = -1;
+            if (id > 0)
+            {
+                try { FmodRuntime.ReleaseDynamicBus(id); } catch { }
+            }
         }
 
         float DistanceTo()
@@ -2359,10 +2595,23 @@ namespace Radical.Fmod
                 if (ChildAlive(c)) children[c].RefreshVoicePriorities(now);
         }
 
+        float FilterCutoff(FmodFilterData filter, double cursor)
+        {
+            if (filter == null) return 0f;
+            int index = filter.automation;
+            if (index < 0 || index >= Event.Data.automation.Length) return filter.cutoff;
+            FmodAutomationData curve = Event.Data.automation[index];
+            if (curve.x.Length == 0 || curve.y.Length != curve.x.Length) return filter.cutoff;
+            return Evaluate(curve, curve.parameter < 0 ? (float)cursor : Parameter(curve.parameter));
+        }
+
         void Mix(FmodVoice voice, double cursor, double now)
         {
             FmodEventData data = Event.Data;
             FmodPlacementData placement = data.placements[voice.Placement];
+            if (data.lowPass != null || data.highPass != null)
+                FmodRuntime.FilterVoice(voice, FilterCutoff(data.lowPass, cursor), data.lowPass == null ? 1f : data.lowPass.resonance,
+                    FilterCutoff(data.highPass, cursor), data.highPass == null ? 1f : data.highPass.resonance);
             float db = voice.Db, semitones = voice.Pitch, fadeInAuto = 1f, fadeOutAuto = 1f;
             int[] automation = placement.automation;
             for (int i = 0; i < automation.Length; i++)
@@ -2395,15 +2644,34 @@ namespace Radical.Fmod
                      || (eventBusId > 0 && voice.BusId == eventBusId))
                 baseGain = 1f;
             else baseGain = routedLocalGain;
-            float linearDb = FmodRuntime.Decibels(db);
-            float volume = Mathf.Min(1f, baseGain * fade * linearDb / FmodRuntime.VoiceHeadroom);
-            voice.AudibleVolume = Mathf.Min(1f, gain * fade * linearDb / FmodRuntime.VoiceHeadroom);
-            voice.CompareVolume = compareGain * envFade * linearDb / FmodRuntime.VoiceHeadroom;
+            float linearDb;
+            if (db == voice.CachedDb) linearDb = voice.CachedLinearDb;
+            else
+            {
+                linearDb = FmodRuntime.Decibels(db);
+                voice.CachedDb = db;
+                voice.CachedLinearDb = linearDb;
+            }
+            float headroom = FmodRuntime.VoiceHeadroom;
+            float scaledLinear = headroom == 1f ? linearDb : linearDb / headroom;
+            float volume = Mathf.Min(1f, baseGain * fade * scaledLinear);
+            voice.AudibleVolume = Mathf.Min(1f, gain * fade * scaledLinear);
+            voice.CompareVolume = compareGain * envFade * scaledLinear;
             bool voiceFadingOut = IsFadingOut || (voice.FadeOutEnd > 0 && (now >= voice.FadeOutStart || AudioSettings.dspTime >= voice.FadeOutStart));
             ApplyVoicePriority(voice, voiceFadingOut);
-            if (Math.Abs(volume - voice.Volume) > 0.002f / FmodRuntime.VoiceHeadroom) voice.Source.volume = voice.Volume = volume;
+            float volEps = headroom == 1f ? 0.002f : 0.002f / headroom;
+            if (Math.Abs(volume - voice.Volume) > volEps) voice.Source.volume = voice.Volume = volume;
             if (Math.Abs(pan - voice.Pan) > 0.01f) voice.Source.panStereo = voice.Pan = pan;
-            float ratio = Mathf.Pow(2f, (semitones + randomPitch + data.pitch) / 12f) * Pitch;
+            float pitchKey = semitones + randomPitch + data.pitch;
+            float pitchFactor;
+            if (pitchKey == voice.CachedPitchKey) pitchFactor = voice.CachedPitchFactor;
+            else
+            {
+                pitchFactor = pitchKey == 0f ? 1f : Mathf.Pow(2f, pitchKey / 12f);
+                voice.CachedPitchKey = pitchKey;
+                voice.CachedPitchFactor = pitchFactor;
+            }
+            float ratio = pitchFactor * Pitch;
             if (Math.Abs(ratio - voice.Ratio) > 0.001f)
             {
                 voice.Source.pitch = voice.Ratio = ratio;
@@ -2415,15 +2683,20 @@ namespace Radical.Fmod
         static float Evaluate(FmodAutomationData curve, float x)
         {
             float[] xs = curve.x, ys = curve.y;
-            if (xs.Length == 0) return 0f;
+            int len = xs.Length;
+            if (len == 0) return 0f;
             if (x <= xs[0]) return ys[0];
-            for (int i = 1; i < xs.Length; i++)
+            int last = len - 1;
+            if (x > xs[last]) return ys[last];
+            if (len == 2 && (curve.step == null || curve.step.Length == 0))
+                return ys[0] + (ys[1] - ys[0]) * (x - xs[0]) / Math.Max(1e-6f, xs[1] - xs[0]);
+            for (int i = 1; i < len; i++)
             {
                 if (x > xs[i]) continue;
                 if (curve.step != null && i - 1 < curve.step.Length && curve.step[i - 1]) return ys[i - 1];
                 return ys[i - 1] + (ys[i] - ys[i - 1]) * (x - xs[i - 1]) / Math.Max(1e-6f, xs[i] - xs[i - 1]);
             }
-            return ys[ys.Length - 1];
+            return ys[last];
         }
 
         // ------------------------------------------------------------ timeline
@@ -2479,7 +2752,28 @@ namespace Radical.Fmod
                 }
                 double until = jump >= 0 ? jumpAt : windowEnd;
                 jumpTo = jump >= 0 ? data.transitions[jump].destination : -1;
-                Placements(planPos, until);
+                if (landed)
+                {
+                    if (Event.HasTimelinePlacements) Placements(planPos, until);
+                    nextEdgeIndex = -1;
+                }
+                else if (Event.HasTimelinePlacements)
+                {
+                    double[] edges = Event.TimelineEdges;
+                    if (edges == null)
+                    {
+                        Placements(planPos, until);
+                    }
+                    else
+                    {
+                        if (nextEdgeIndex < 0) nextEdgeIndex = FindFirstEdgeAfter(edges, planPos);
+                        if (nextEdgeIndex < edges.Length && edges[nextEdgeIndex] <= until)
+                        {
+                            Placements(planPos, until);
+                            while (nextEdgeIndex < edges.Length && edges[nextEdgeIndex] <= until) nextEdgeIndex++;
+                        }
+                    }
+                }
                 jumpTo = -1;
                 includeStart = false;
                 landed = false;
@@ -2520,16 +2814,29 @@ namespace Radical.Fmod
                 }
                 planPos = destination;
                 planDsp = jumpDsp;
+                nextEdgeIndex = -1;
                 landed = true;
                 if (segments == segmentDsp.Length) segments--;
                 segmentDsp[segments] = jumpDsp;
                 segmentPos[segments] = destination;
                 segments++;
                 jumpFadeIn = taken.fadeIn;
-                Placements(planPos, planPos);
+                if (Event.HasTimelinePlacements) Placements(planPos, planPos);
                 jumpFadeIn = 0;
                 landed = false;
             }
+        }
+
+        static int FindFirstEdgeAfter(double[] edges, double pos)
+        {
+            int lo = 0, hi = edges.Length;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) >> 1;
+                if (edges[mid] <= pos) lo = mid + 1;
+                else hi = mid;
+            }
+            return lo;
         }
 
         bool TransitionConditionsHold(FmodTransitionData transition)
@@ -2927,6 +3234,7 @@ namespace Radical.Fmod
                     if (snapshotUses[placement] == null && instrument.snapshot >= 0)
                     {
                         snapshotUses[placement] = new FmodSnapshotUse { Data = FmodRuntime.Data.snapshots[instrument.snapshot], Intensity = instrument.intensity / 100f };
+                        activeSnapshotCount++;
                         FmodRuntime.Snapshots.Add(snapshotUses[placement]);
                         FmodRuntime.BusesDirty = true;
                     }
@@ -3004,10 +3312,11 @@ namespace Radical.Fmod
             segments++;
             planDsp = dsp;
             planPos = position;
+            nextEdgeIndex = -1;
             landed = true;
             includeStart = true;
             timelineDone = false;
-            Placements(planPos, planPos);
+            if (Event.HasTimelinePlacements) Placements(planPos, planPos);
             landed = false;
         }
 
@@ -3104,7 +3413,8 @@ namespace Radical.Fmod
             // FMOD pans a mono sound into stereo at constant power: at the centre each side gets 0.707 (-3 dB). The
             // mixer (as Unity does) plays a centred mono source at full level on both sides.
             if (clipData.channels == 1) db -= MonoCentreDb;
-            float ratio = Mathf.Pow(2f, (semitones + randomPitch + Event.Data.pitch) / 12f) * Pitch;
+            float spawnPitchKey = semitones + randomPitch + Event.Data.pitch;
+            float ratio = (spawnPitchKey == 0f ? 1f : Mathf.Pow(2f, spawnPitchKey / 12f)) * Pitch;
             long frames = clipData.samples > 0 ? clipData.samples : clip.samples;
             int freq = clipData.rate > 0 ? clipData.rate : clip.frequency;
             long sample = (long)((clipOffset * ratio + trim) * freq / Rate);
@@ -3117,7 +3427,7 @@ namespace Radical.Fmod
             double now = AudioSettings.dspTime;
             double attackStartDsp = instrument.kind <= 1 ? placementState[placement].AttackStartDsp : dsp;
             double fadeInEnd = instrument.kind <= 1 ? placementState[placement].FadeInEnd : 0;
-            if (audibleGain <= MinAudibleGain && !IsMusic)
+            if (audibleGain <= MinAudibleGain && !IsMusic && !TappedBusAudible())
             {
                 // Never allocate or steal a voice/stream for a silent non-Music instance (e.g. a timeline
                 // transition firing during the 0.25s 3D spatial hysteresis grace period); mark needsRevive
@@ -3155,7 +3465,7 @@ namespace Radical.Fmod
                 }
                 bool envStream = stream && IsEnvironment;
                 bool releasesStream = !stream || (envStream ? replaceLocal.EnvStream : replaceLocal.Stream);
-                if (!releasesStream && !FmodRuntime.CanAllocate(stream, IsEnvironment, tier, requestGain, reviving, this))
+                if (!releasesStream && !FmodRuntime.CanAllocate(stream, IsEnvironment, tier, requestGain, reviving, this, now))
                 {
                     if (IsRevivable(placement)) needsRevive = true;
                     return;
@@ -3170,68 +3480,82 @@ namespace Radical.Fmod
                 if (IsRevivable(placement)) needsRevive = true;
                 return;
             }
-            if (reviving && FmodNative.Tracing)
-                Debug.Log((string.IsNullOrEmpty(FmodConfig.LogTag) ? "RADICAL_FMOD" : FmodConfig.LogTag) + "_EV f=" + Time.frameCount + " voice revived " + Event.Data.path + " pl=" + placement + " sample=" + sample);
-            voice.Owner = this;
-            voice.Placement = placement;
-            voice.Occurrence = placementState[placement].Epoch;
-            voice.LeafInstrument = leafIdx;
-            voice.Trim = trim;
-            voice.StartOffset = startOffset;
-            int targetBus = 0;
-            int tdIdx = -1;
-            if (FmodRuntime.BusDspAvailable)
+            int createdTrackBus = -1;
+            try
             {
-                int trackBus = where.trackDynamics >= 0 ? EnsureTrackBus(where.trackDynamics) : 0;
-                if (trackBus > 0) { targetBus = trackBus; tdIdx = where.trackDynamics; }
-                else if (eventBusId > 0) targetBus = eventBusId;
-                else if (effectiveMixerBusId > 0) targetBus = effectiveMixerBusId;
+                int targetBus = 0;
+                int tdIdx = -1;
+                if (FmodRuntime.BusDspAvailable)
+                {
+                    bool trackCreated = false;
+                    int trackBus = where.trackDynamics >= 0 ? EnsureTrackBus(where.trackDynamics, out trackCreated) : 0;
+                    if (trackCreated) createdTrackBus = where.trackDynamics;
+                    if (trackBus > 0) { targetBus = trackBus; tdIdx = where.trackDynamics; }
+                    else if (eventBusId > 0) targetBus = eventBusId;
+                    else if (effectiveMixerBusId > 0) targetBus = effectiveMixerBusId;
+                }
+                if (reviving && FmodNative.Tracing)
+                    Debug.Log((string.IsNullOrEmpty(FmodConfig.LogTag) ? "RADICAL_FMOD" : FmodConfig.LogTag) + "_EV f=" + Time.frameCount + " voice revived " + Event.Data.path + " pl=" + placement + " sample=" + sample);
+                voice.Owner = this;
+                voice.Placement = placement;
+                voice.Occurrence = placementState[placement].Epoch;
+                voice.LeafInstrument = leafIdx;
+                voice.Trim = trim;
+                voice.StartOffset = startOffset;
+                voice.TrackDynamics = tdIdx;
+                FmodRuntime.RouteVoice(voice, targetBus, targetBus > 0 ? FmodRuntime.VoiceHeadroom : 1f);
+                voice.Stream = stream;
+                voice.Sync = sync;
+                voice.Loop = loop;
+                voice.InitialRatio = ratio;
+                voice.NeedPlayingPoll = !loop && (!sync || frames <= 0 || freq <= 0 || ratio <= 0f);
+                voice.NextPlayingCheckDsp = Math.Max(now, dsp) + FmodRuntime.PlayingHealthCheckInterval;
+                voice.Db = db;
+                voice.Pitch = semitones;
+                voice.Attack = attack;
+                voice.CachedDb = float.NaN;
+                voice.CachedPitchKey = float.NaN;
+                voice.AttackStartDsp = attackStartDsp;
+                voice.PlayOffset = 0;
+                voice.Ratio = 0f;
+                voice.Volume = -1f;
+                voice.Pan = 2f;
+                voice.StartDsp = dsp;
+                voice.EndDsp = double.MaxValue;
+                voice.FadeOutStart = voice.FadeOutEnd = 0;
+                voice.FadeInEnd = fadeInEnd;
+                voice.Clip = leaf.clip;
+                AudioSource source = voice.Source;
+                source.clip = clip;
+                source.loop = loop;
+                source.timeSamples = (int)sample;
+                Mix(voice, Cursor(dsp), dsp);
+                if (dsp <= now + 0.005) source.Play();
+                else source.PlayScheduled(dsp);
+                if (sync)
+                {
+                    double regionLeft = (where.length - offset) / Rate;
+                    voice.EndDsp = Math.Max(now, dsp) + regionLeft;
+                    if (placementState[placement].EndDsp > 0)
+                        voice.EndDsp = Math.Min(voice.EndDsp, placementState[placement].EndDsp);
+                    if (!loop && freq > 0 && ratio > 0f)
+                        voice.EndDsp = Math.Min(voice.EndDsp, Math.Max(now, dsp) + (frames - sample) / (double)freq / ratio + 0.05);
+                }
+                if (loop && leaf.loopCount > 0 && freq > 0 && ratio > 0f)
+                {
+                    double turns = (frames * (double)leaf.loopCount + (frames - sample)) / (double)freq / ratio;
+                    voice.EndDsp = Math.Min(voice.EndDsp, Math.Max(now, dsp) + turns);
+                }
+                if (voice.EndDsp < double.MaxValue && sync) source.SetScheduledEndTime(voice.EndDsp);
+                voices.Add(voice);
+                hasPlayedAnyVoice = true;
             }
-            voice.TrackDynamics = tdIdx;
-            FmodRuntime.RouteVoice(voice, targetBus, targetBus > 0 ? FmodRuntime.VoiceHeadroom : 1f);
-            voice.Stream = stream;
-            voice.Sync = sync;
-            voice.Loop = loop;
-            voice.InitialRatio = ratio;
-            voice.NeedPlayingPoll = !loop && (!sync || frames <= 0 || freq <= 0 || ratio <= 0f);
-            voice.NextPlayingCheckDsp = Math.Max(now, dsp) + FmodRuntime.PlayingHealthCheckInterval;
-            voice.Db = db;
-            voice.Pitch = semitones;
-            voice.Attack = attack;
-            voice.AttackStartDsp = attackStartDsp;
-            voice.PlayOffset = 0;
-            voice.Ratio = 0f;
-            voice.Volume = -1f;
-            voice.Pan = 2f;
-            voice.StartDsp = dsp;
-            voice.EndDsp = double.MaxValue;
-            voice.FadeOutStart = voice.FadeOutEnd = 0;
-            voice.FadeInEnd = fadeInEnd;
-            voice.Clip = leaf.clip;
-            AudioSource source = voice.Source;
-            source.clip = clip;
-            source.loop = loop;
-            source.timeSamples = (int)sample;
-            Mix(voice, Cursor(dsp), dsp);
-            if (dsp <= now + 0.005) source.Play();
-            else source.PlayScheduled(dsp);
-            if (sync)
+            catch
             {
-                double regionLeft = (where.length - offset) / Rate;
-                voice.EndDsp = Math.Max(now, dsp) + regionLeft;
-                if (placementState[placement].EndDsp > 0)
-                    voice.EndDsp = Math.Min(voice.EndDsp, placementState[placement].EndDsp);
-                if (!loop && freq > 0 && ratio > 0f)
-                    voice.EndDsp = Math.Min(voice.EndDsp, Math.Max(now, dsp) + (frames - sample) / (double)freq / ratio + 0.05);
+                if (createdTrackBus >= 0) RollbackTrackBus(createdTrackBus);
+                FmodRuntime.Free(voice);
+                throw;
             }
-            if (loop && leaf.loopCount > 0 && freq > 0 && ratio > 0f)
-            {
-                double turns = (frames * (double)leaf.loopCount + (frames - sample)) / (double)freq / ratio;
-                voice.EndDsp = Math.Min(voice.EndDsp, Math.Max(now, dsp) + turns);
-            }
-            if (voice.EndDsp < double.MaxValue && sync) source.SetScheduledEndTime(voice.EndDsp);
-            voices.Add(voice);
-            hasPlayedAnyVoice = true;
         }
 
         static float Random01() { return (float)FmodRuntime.Rng.NextDouble(); }
