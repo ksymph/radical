@@ -4,7 +4,7 @@
 
 ## Start from a similar port
 
-For a new game, use the [port template](https://github.com/xob0t/radical-port-template#first-checkout). Identify the Unity version, scripting backend and installed build. Check the generated [game pack](game-pack.md) against that install. Pick a first goal you can see in the game, such as reaching a playable scene.
+For a new game, start with the [template setup guide](port-template.md). Identify the Unity version, scripting backend and installed build. Check the generated [game pack](game-pack.md) against that install. Pick a first goal you can see in the game, such as reaching a playable scene.
 
 Look for a reference port that solved a similar problem.
 
@@ -21,7 +21,7 @@ Build an offline package with store integration disabled in the port. [PlatformS
 
 Before playtesting, [audit Unity icalls](../tools/audit_icalls.py) on both PC and Vita. Trace missing or stubbed calls to game code and fix critical gaps. For IL2CPP, check recovery failures on the same paths. Follow [Radical's run and content rules](../AGENTS.md). Use the port's verified offline build for hidden, muted, frame-limited runs. Never launch the game's shipped executable or GameAssembly.
 
-Look for the result of an action. A log can show that a button arrived even when the menu ignored it. An [input replay](https://github.com/xob0t/radical-port-template/tree/main/scripts/gates), a screenshot or a game-side trace can each be useful. Keep a short route that reaches the behavior you care about.
+Check what changed in the game. Choose a short way to reproduce the behavior and capture the evidence that best shows it. The [run harness](run-harness.md) supports input replay, screenshots and traces. Keep game-specific routes and assertions in the port.
 
 ## Compare with Unity
 
