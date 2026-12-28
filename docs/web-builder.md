@@ -54,6 +54,19 @@ With `py_runtime=True`, `browser_build.js` provides three operations for custom 
 2. Keep extra outputs on the page. Pass the generated sources and compressed toolchain to `compileSources(script, events, sources)`. Its fresh worker handles `buildEboot` with `compileTranslated`. This releases the managed heap before unpacking LLVM or starting Clang.
 3. Call `writePackage(fileHandle, entries, progress)` with pairs of destination name and bytes, Blob or async reader. The writer checks names before opening the destination, streams local files, and aborts an incomplete write. Optional `onEntry`, `onChunk` and `onFinish` callbacks report progress.
 
+Use `writeGamePackage` for builders that already keep their verified base in memory. Supply the manifest's `vpkEntries`, a `readBase` callback, the port's `parseCg` shader manifest parser, converted `outputs` and `gameFiles`. Each file is a destination name paired with bytes or a Blob. A slice or a patched Blob can stream alongside original files. Pass `ebootBytes` separately for an executable-first archive, or include it in `outputs` to preserve base-first ordering.
+
+## Check a staged port locally
+
+For ports using the shared folder picker and Save flow, install Playwright and run the headless integration check from Radical. Use a fully staged, trusted site under the port's ignored `work/` folder.
+
+```sh
+python -m pip install playwright
+python -I tools/web-builder/check_web.py --site <port>/work/web-site --game "<game folder>" --channel msedge
+```
+
+The check serves only the site over loopback, selects the local game folder and replaces the native save dialog with a temporary browser file handle. It verifies the saved ZIP, Vita executable header, title ID and LiveArea files, prints the package hash and removes the temporary output. It requires the same network access as the web builder. Use `--channel chrome` for Chrome, or install Playwright Chromium and omit the channel. No console is needed.
+
 ## Pages and tests
 
 Pin the engine checkout and `xob0t/radical/.github/workflows/deploy-web-builder.yml` to the same commit. The caller controls release events and runs the port-specific tests and staging steps. Upload the site with `actions/upload-pages-artifact`, then call the workflow from a dependent job with `pages: write` and `id-token: write`. Keep deployment off pull requests.

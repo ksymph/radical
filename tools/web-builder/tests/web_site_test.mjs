@@ -110,6 +110,31 @@ const install = await verifyInstall(mono, [file('M/A.dll', a), file('M/Unused.dl
 await buildVpk(target, { managed_dir: 'M' }, install, () => {});
 assert.equal(live, false);
 assert.deepEqual(requests, ['prepare', 'prepareManaged', 'buildManaged', 'buildEboot']);
-const { inWorker } = await import(web + 'browser_build.js');
+const { inWorker, writeGamePackage } = await import(web + 'browser_build.js');
 await assert.rejects(inWorker('translate.js', {}, async () => { throw Error('bad input'); }), /bad input/);
 assert.equal(live, false);
+
+let current;
+const cancelled = inWorker('translate.js', { onStart: client => { current = client; } },
+  async client => { await Promise.resolve(); return client.call('stale', []); });
+current.terminate();
+await assert.rejects(cancelled, /stopped/);
+assert.equal(live, false);
+
+const baseNames = ['radical-game.txt', 'sce_sys/param.sfo', 'cg/cg-programs.txt', 'cg/pass.cg'];
+const progress = [];
+const specGame = {
+  base: { vpkEntries: baseNames.map(name => [name, name]) },
+  readBase: async () => Uint8Array.of(70),
+  parseCg: () => new Set(['cg/pass.cg']),
+  ebootBytes: a,
+  outputs: [['data/scenes', a]],
+  gameFiles: [['data/stream', new Blob(['audio'])]],
+  onStep: fraction => progress.push(fraction),
+};
+await writeGamePackage(sink, specGame);
+assert.deepEqual(progress, [...progress].sort((a, b) => a - b));
+const unopened = { createWritable: () => assert.fail('invalid package opened the destination') };
+await assert.rejects(writeGamePackage(unopened, { ...specGame, parseCg: () => new Set() }), /undeclared/);
+await assert.rejects(writeGamePackage(unopened, { ...specGame, readBase: () => Uint8Array.of(0) }), /Invalid Cg/);
+await assert.rejects(writeGamePackage(unopened, { ...specGame, gameFiles: [['DATA/SCENES', a]] }), /Duplicate/);

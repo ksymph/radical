@@ -5,6 +5,7 @@ export async function inWorker(script, events, run) {
   const worker = new Worker(new URL(script, import.meta.url), { type: 'module' });
   const client = attachCoordinatorWorker(worker, events);
   try {
+    events?.onStart?.(client);
     return await run(client);
   } finally {
     client.terminate();
@@ -21,15 +22,23 @@ export function compileSources(script, events, sources) {
 // Entries hold bytes, disk-backed Blobs or lazy readers for pinned base files.
 // Validate every destination before opening the user's file.
 export async function writePackage(target, entries, { onEntry, onChunk, onFinish } = {}) {
+  validatePackage(entries);
+  return streamPackage(target, entries, { onEntry, onChunk, onFinish });
+}
+
+function validatePackage(entries) {
   const names = new Set();
   for (const [name] of entries) {
     validateEntryName(name);
-    if (names.has(name.toLowerCase())) throw new Error('Duplicate VPK entry ' + name);
+    if (names.has(name.toLowerCase())) throw new Error('Duplicate VPK entry path: ' + name);
     names.add(name.toLowerCase());
   }
   for (const name of ['eboot.bin', 'sce_sys/param.sfo', 'radical-game.txt']) {
     if (!names.has(name)) throw new Error('Missing VPK entry ' + name);
   }
+}
+
+async function streamPackage(target, entries, { onEntry, onChunk, onFinish }) {
   const stream = await target.createWritable();
   try {
     const zip = new ZipStreamWriter(stream);
@@ -48,4 +57,57 @@ export async function writePackage(target, entries, { onEntry, onChunk, onFinish
     await stream.abort().catch(() => {});
     throw error;
   }
+}
+
+// Ports with converted data keep a verified base in memory for save retries.
+// Preserve the order of their generated files and stream original files from disk.
+export async function writeGamePackage(target, {
+  base, readBase, parseCg, ebootBytes, outputs, gameFiles, onStep = () => {},
+}) {
+  const entries = [...base.vpkEntries, ...outputs, ...gameFiles];
+  if (ebootBytes !== undefined) {
+    if (!ebootBytes?.byteLength) throw new Error('Missing compiled eboot.bin bytes.');
+    entries.unshift(['eboot.bin', ebootBytes]);
+  }
+  const baseStart = ebootBytes === undefined ? 0 : 1;
+  validatePackage(entries);
+
+  const index = 'cg/cg-programs.txt';
+  const manifest = await readBase(index);
+  if (!manifest) throw new Error('Missing ' + index);
+  const declared = parseCg(new TextDecoder().decode(manifest));
+  const shaders = new Set(base.vpkEntries.map(([, path]) => path)
+    .filter(path => path.startsWith('cg/') && path.endsWith('.cg')));
+  for (const path of shaders) {
+    if (!declared.has(path)) throw new Error('Base contains undeclared shader file ' + path);
+  }
+  for (const path of declared) {
+    if (path !== index && !shaders.has(path)) throw new Error('Missing declared shader ' + path);
+  }
+  for (const [i, [name, path]] of base.vpkEntries.entries()) {
+    const bytes = path === index ? manifest : await readBase(path);
+    if (!bytes) throw new Error('Missing verified base file ' + path);
+    if (shaders.has(path) && (!bytes.byteLength || bytes.byteLength > (256 << 10)
+      || bytes.includes(0) || !new TextDecoder().decode(bytes).trim())) {
+      throw new Error('Invalid Cg shader source ' + path);
+    }
+    entries[baseStart + i] = [name, bytes];
+  }
+
+  const total = entries.reduce((sum, [, data]) => sum + (data.byteLength ?? data.size), 0);
+  let done = 0;
+  const report = text => onStep(Math.min(0.99, done / Math.max(1, total)), text);
+  return streamPackage(target, entries, {
+    onEntry(name, index) {
+      report('Adding ' + name);
+      const data = entries[index][1];
+      if (!(data instanceof Blob)) done += data.byteLength;
+    },
+    onChunk(name, phase, n) {
+      // Each chunk is read once for its CRC and once for writing.
+      done += n / 2;
+      report('Streaming ' + name);
+    },
+    onFinish() { report('Finalizing VPK'); },
+  });
 }

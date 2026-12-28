@@ -114,7 +114,7 @@ export function attachHelperWorker(helper, index, onLine, onStep) {
   };
 }
 
-export function attachCoordinatorWorker(worker, { onLine = () => {}, onStep = () => {}, onDead = () => {} } = {}) {
+export function attachCoordinatorWorker(worker, { onLine = () => {}, onStep = () => {}, onDead = () => {}, onHints = () => {} } = {}) {
   const waiting = new Map();
   let lastId = 0;
   let dead = false;
@@ -139,6 +139,8 @@ export function attachCoordinatorWorker(worker, { onLine = () => {}, onStep = ()
       onLine(data.text);
     } else if (data.event === 'step') {
       onStep(data.fraction, data.text);
+    } else if (data.event === 'hints') {
+      onHints(data.hints);
     } else if (data.event === 'messageerror') {
       failAll(`The builder could not read the request (${data.error || 'messageerror'}). Close other tabs and try again.`);
     } else {
