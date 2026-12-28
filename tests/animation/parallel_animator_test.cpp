@@ -15,6 +15,7 @@
 #include "animation/objects.h"
 #include "core/frame_workers.h"
 #include "player/player.h"
+#include "render/objects.h"
 #include "render/sprite.h"
 
 using namespace radical;
@@ -179,7 +180,7 @@ struct Scene {
         return c.get();
     }
 
-    Scene(int count, bool event) {
+    Scene(int count, bool event, bool paused = false) {
         auto& d = avatar.data;
         d.scale = 1.5f;
         d.tdof = true;
@@ -195,6 +196,11 @@ struct Scene {
         auto* single = controller(false, false, event);
         auto* layered = controller(false, true);
         auto* humanoid = controller(true, true);
+        if (paused) {
+            auto data = std::make_shared<anim::ControllerData>(*humanoid->data);
+            data->layers[0].ik_pass = false;
+            humanoid->data = data;
+        }
         for (int i = 0; i < count; ++i) {
             auto& actor = group.emplace_back();
             auto* go = object("Actor");
@@ -209,7 +215,7 @@ struct Scene {
             go->add_component(a);
             a->controller = human ? humanoid : i % 3 ? layered : single;
             if (human) a->set_avatar(&avatar);
-            a->apply_root_motion = i % 3 != 0;
+            a->apply_root_motion = !paused && i % 3 != 0;
             a->fire_events = event && !i;
             a->speed = 1 + i * .075f;
             a->ensure_initialized();
@@ -428,6 +434,201 @@ std::vector<unsigned char> callback_frames(bool parallel, Scenario scenario) {
     return result;
 }
 
+void test_paused(bool parallel) {
+    anim::set_parallel_anim_for_test(parallel);
+    Scene scene(16, false, true);
+    auto tick = [] {
+        anim::reset_skip_write_stats();
+        anim::update(0, dt, 0);
+        return anim::skip_write_stats().paused_animators;
+    };
+    auto& actor = scene.group[1];
+    auto* a = actor.a;
+    auto* human = scene.group[2].a;
+    check(tick() == 0 && a->runtime->written_valid && human->human && human->human->has_pose,
+          "first paused frame commits all actors");
+    tick();
+    std::vector<unsigned char> before, after;
+    scene.snapshot(before);
+    check(tick() == 16 && !anim::parallel_anim_jobs_for_test(), "settled zero step skips all 16 actors");
+    scene.snapshot(after);
+    check(before == after, "paused pose retained bit for bit");
+    a->update_mode = 2;
+    const float t = a->runtime->machines[0].cur.time;
+    tick();
+    check(a->runtime->machines[0].cur.time > t && human->runtime->machines[0].cur.time == 0,
+          "unscaled time advances independently");
+    a->speed = 0;
+    tick();
+    check(tick() == 16, "zero speed skips a settled unscaled animator");
+    a->update_mode = 0;
+    a->speed = 1;
+
+    auto* joint = actor.transforms[1];
+    const auto rot = joint->local_rotation;
+    joint->set_local_rotation({0, 1, 0, 0});
+    check(tick() < 16 && std::memcmp(&rot, &joint->local_rotation, sizeof rot) == 0,
+          "external transform edit restored while paused");
+    auto* hip = scene.group[2].transforms[1];
+    const auto hip_pos = hip->local_position;
+    hip->set_local_position({100, 100, 100});
+    tick();
+    check(std::memcmp(&hip_pos, &hip->local_position, sizeof hip_pos) == 0, "external humanoid edit restored");
+    const auto old_mix = anim::get_float(a, hash("Output"));
+    anim::set_float(a, hash("Mix"), .8f);
+    check(tick() < 16 && anim::get_float(a, hash("Output")) != old_mix, "parameter invalidates paused blend");
+    tick();
+    anim::set_layer_weight(a, 1, .2f);
+    check(tick() < 16, "layer change invalidates paused blend");
+    tick();
+    anim::play(a, hash("Run"), 0, .5f, false);
+    check(tick() < 16 && a->runtime->machines[0].cur.time == .5f, "paused Play samples entry");
+    tick();
+    anim::set_trigger(a, hash("Go"), true);
+    tick();
+    check(anim::is_in_transition(a, 0) && !anim::get_bool(a, hash("Go")) && tick() < 16,
+          "paused trigger enters transition and keeps stepping");
+    anim::rebind(a);
+    check(tick() < 16 && a->runtime->written_valid && !anim::is_in_transition(a, 0), "rebind forces first commit");
+    tick();
+    anim::cross_fade(a, hash("Finish"), .25f, 0, 0, .5f, false);
+    check(tick() < 16 && anim::is_in_transition(a, 0), "explicit crossfade invalidates paused state");
+    anim::rebind(a);
+    tick();
+    tick();
+    auto* solo = scene.group[0].a;
+    anim::set_controller(solo, a->controller);
+    check(tick() < 16 && solo->runtime->data == a->controller->data, "controller swap forces evaluation");
+    human->set_avatar(nullptr);
+    check(tick() < 16 && !human->human, "avatar removal invalidates paused rig");
+    human->set_avatar(&scene.avatar);
+    check(tick() < 16 && human->human && human->human->has_pose, "avatar remaps at zero delta");
+    tick();
+    a->runtime->has_on_animator_move = true;
+    a->runtime->root_motion = true;
+    check(tick() < 16 && !a->runtime->paused.valid, "OnAnimatorMove stays on callback path");
+    auto with_ik = std::make_shared<anim::ControllerData>(*human->controller->data);
+    with_ik->layers[0].ik_pass = true;
+    human->controller->data = with_ik;
+    tick();
+    tick();
+    check(!human->runtime->paused.valid, "IK pass never bypasses OnAnimatorIK");
+}
+
+void test_paused_material_override() {
+    render::Material mat;
+    const auto fade = render::property_id("_Fade");
+    mat.props.set_float(fade, .1f);
+    Scene scene(1, false, true);
+    auto& actor = scene.group.front();
+    actor.renderer->push_shared_material(&mat);
+    auto* a = actor.a;
+    auto* base = a->controller;
+    auto data = std::make_shared<anim::ClipData>();
+    data->bindings.push_back({0, (8u << 28) | (hash("_Fade") & 0x0fffffffu),
+                              int(ClassID::SpriteRenderer), anim::kCustomRendererMaterial});
+    data->constants = {.6f};
+    auto& clip = scene.clips.emplace_back(std::make_unique<AnimationClip>());
+    clip->data = data;
+    clip->length = 1;
+    auto& swap = scene.controllers.emplace_back(
+        std::make_unique<RuntimeAnimatorController>(ClassID::AnimatorOverrideController));
+    swap->base_controller = base;
+    swap->overrides.set_override(base->clips[0], clip.get());
+
+    auto tick = [] {
+        anim::reset_skip_write_stats();
+        anim::update(0, dt, 0);
+        return anim::skip_write_stats().paused_animators;
+    };
+    tick();
+    tick();
+    check(tick() == 1, "base pose settles before material override");
+    anim::set_controller(a, swap.get());
+    tick();
+    const auto* block = actor.renderer->property_block_if_any();
+    const auto* value = block ? block->find(fade) : nullptr;
+    check(value && value->as_float() == .6f, "override binds and writes material at zero step");
+    anim::set_controller(a, base);
+    tick();
+    tick();
+    const auto& rt = *a->runtime;
+    check(rt.compiled_plan && !rt.compiled_plan->has_material_bindings &&
+              (rt.skippable_domain_mask & (1u << uint8_t(AnimWriteDomain::Material))),
+          "lazy material slot survives return to base outside the compiled plan");
+    check(tick() == 0 && !rt.paused.valid, "live override material slot keeps paused skip disarmed");
+}
+
+void test_paused_avatar_scale_mutation() {
+    auto run_scale = [](bool parallel, bool mutate_after_pause) {
+        anim::set_parallel_anim_for_test(parallel);
+        Scene scene(16, false, true);
+        if (!mutate_after_pause) scene.avatar.data.scale = 2.5f;
+        auto tick = [] {
+            anim::reset_skip_write_stats();
+            anim::update(0, dt, 0);
+            return anim::skip_write_stats().paused_animators;
+        };
+        tick();
+        tick();
+        check(tick() == 16, "actors settle before paused AvatarData scale edit");
+        if (mutate_after_pause) {
+            auto* hip = scene.group[2].transforms[1];
+            const auto before_hip = hip->local_position;
+            scene.avatar.data.scale = 2.5f;
+            const uint64_t skipped = tick();
+            check(skipped < 16, "in-place AvatarData scale edit invalidates paused humanoid actors");
+            check(std::memcmp(&before_hip, &hip->local_position, sizeof before_hip) != 0,
+                  "in-place AvatarData scale edit re-applies humanoid transforms while paused");
+            check(tick() == 16, "re-applied humanoid pose re-arms paused skip");
+        }
+        std::vector<unsigned char> out;
+        scene.snapshot(out);
+        return out;
+    };
+    const auto fresh_serial = run_scale(false, false);
+    const auto mutated_serial = run_scale(false, true);
+    const auto mutated_parallel = run_scale(true, true);
+    check(mutated_serial == fresh_serial, "paused AvatarData scale mutation matches fresh serial solve");
+    check(mutated_parallel == fresh_serial, "paused AvatarData scale mutation matches serial in parallel mode");
+}
+
+void test_paused_callback() {
+    Scene scene(8, true, true);
+    current = &scene;
+    anim::set_parallel_anim_for_test(1);
+    anim::update(0, dt, 0);
+    anim::update(0, dt, 0);
+    auto* later = scene.group[4].a;
+    check(later->runtime->paused.valid, "later animator settled before callback");
+    scene.group[0].a->update_mode = 2;
+    anim::set_event_observer_for_test([](GameObject*, const anim::Event&) {
+        current->mutated = true;
+        anim::play(current->group[4].a, hash("Finish"), 0, .7f, false);
+    });
+    anim::update(0, dt, 0);
+    anim::set_event_observer_for_test(nullptr);
+    check(scene.mutated && later->runtime->machines[0].cur.time == .7f &&
+          !later->runtime->machines[0].cur.hold_entry, "earlier callback invalidates speculative pause hit");
+    current = nullptr;
+}
+
+void benchmark_paused() {
+    for (bool parallel : {false, true}) {
+        Scene scene(16, false, true);
+        anim::set_parallel_anim_for_test(parallel);
+        for (int i = 0; i < 30; ++i) anim::update(i < 10 ? dt : 0, dt, 0);
+        double samples[9];
+        for (auto& sample : samples) {
+            auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 1000; ++i) anim::update(0, dt, 0);
+            sample = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 1000;
+        }
+        std::sort(std::begin(samples), std::end(samples));
+        std::printf("%s 16 paused actors median %.2f us/frame\n", parallel ? "parallel" : "serial", samples[4]);
+    }
+}
+
 void benchmark() {
     for (bool parallel : {false, true}) {
         Scene scene(actors, false);
@@ -462,6 +663,10 @@ int main(int argc, char** argv) {
         anim::update(dt, dt, 1);
         check(anim::parallel_anim_jobs_for_test() == 0, "three eligible out of six stay serial");
     }
+    for (bool parallel : {false, true}) test_paused(parallel);
+    test_paused_material_override();
+    test_paused_avatar_scale_mutation();
+    test_paused_callback();
     for (bool event : {false, true}) {
         const auto reference = run(false, event);
         const auto result = run(true, event);
@@ -2270,6 +2475,7 @@ int main(int argc, char** argv) {
         }
     }
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) benchmark();
+    if (argc > 1 && std::strcmp(argv[1], "--bench-paused") == 0) benchmark_paused();
     anim::set_parallel_anim_for_test(-1);
     check(anim::parallel_anim_enabled() == environment, "restore environment setting");
     FrameWorkers::shutdown();

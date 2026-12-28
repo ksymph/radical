@@ -13,6 +13,7 @@
 //   uniform-scale, reflection, non-uniform scale/shear, unnormalized weights, degenerate zero normal,
 //   and missing/destroyed bone slots.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -260,6 +261,42 @@ void init_basic_mesh(Mesh& mesh, size_t nv, bool with_normals, bool with_tangent
     mesh.set_bind_poses(binds);
 }
 
+void check_gpu_skin_parity(const Mesh& mesh, const SkinBonePoses& poses, const std::vector<GpuSkinVertex>& stream,
+                           const std::vector<Vector4>& rows, float position_eps = .001f, float normal_eps = .001f) {
+    std::vector<uint8_t> cpu;
+    uint32_t stride = 0;
+    expect(skin_vertices_packed(mesh, poses, cpu, stride), "CPU reference skin");
+    for (size_t v = 0; v < stream.size(); ++v) {
+        float p[4], n[4], t[4]{};
+        mesh.channel(0)->read_floats(v, p);
+        mesh.channel(1)->read_floats(v, n);
+        if (mesh.channel(2)) mesh.channel(2)->read_floats(v, t);
+        float w[4], sum = 0, pos[3]{}, normal[3]{}, tangent[3]{};
+        for (int j = 0; j < 4; ++j) sum += (w[j] = unity_math::half_to_float(stream[v].weights[j]));
+        expect(near_f(sum, 1, 0.0005f), "normalized within half precision");
+        for (int j = 0; j < 4; ++j) {
+            for (int r = 0; r < 3; ++r) {
+                const Vector4 row = rows[3 * stream[v].indices[j] + r];
+                pos[r] += w[j] / sum * (row.x*p[0] + row.y*p[1] + row.z*p[2] + row.w);
+                normal[r] += w[j] / sum * (row.x*n[0] + row.y*n[1] + row.z*n[2]);
+                tangent[r] += w[j] / sum * (row.x*t[0] + row.y*t[1] + row.z*t[2]);
+            }
+        }
+        SkinnedVertex expected{};
+        std::memcpy(&expected, cpu.data() + stride * v, stride);
+        if (position_eps == 0)
+            expect(std::memcmp(pos, &expected.position, sizeof pos) == 0, "GPU position bit parity");
+        else
+            expect(near_v3({pos[0],pos[1],pos[2]}, expected.position, position_eps), "GPU position parity");
+        if (normal_eps > 0)
+            expect(near_v3(ref_unit({normal[0],normal[1],normal[2]}), expected.normal, normal_eps), "GPU normal parity");
+        if (mesh.channel(2)) {
+            const auto u = ref_unit({tangent[0], tangent[1], tangent[2]});
+            expect(near_v4({u.x, u.y, u.z, t[3]}, expected.tangent, .001f), "GPU tangent and handedness parity");
+        }
+    }
+}
+
 void test_gpu_skin() {
     Mesh mesh;
     init_basic_mesh(mesh, 4, true, false, std::vector<Matrix4>(4, Matrix4::identity()));
@@ -282,28 +319,7 @@ void test_gpu_skin() {
     }
     std::vector<Vector4> rows;
     expect(pack_skin_palette(mesh, poses, rows) && rows.size() == 12, "three rows per pose");
-    std::vector<uint8_t> cpu;
-    uint32_t stride = 0;
-    expect(skin_vertices_packed(mesh, poses, cpu, stride), "CPU reference skin");
-    for (size_t v = 0; v < 4; ++v) {
-        float p[4], n[4];
-        mesh.channel(0)->read_floats(v, p);
-        mesh.channel(1)->read_floats(v, n);
-        float w[4], sum = 0, pos[3]{}, normal[3]{};
-        for (int j = 0; j < 4; ++j) sum += (w[j] = unity_math::half_to_float(stream[v].weights[j]));
-        expect(near_f(sum, 1, 0.0005f), "normalized within half precision");
-        for (int j = 0; j < 4; ++j) {
-            for (int r = 0; r < 3; ++r) {
-                const Vector4 row = rows[3 * stream[v].indices[j] + r];
-                pos[r] += w[j] / sum * (row.x*p[0] + row.y*p[1] + row.z*p[2] + row.w);
-                normal[r] += w[j] / sum * (row.x*n[0] + row.y*n[1] + row.z*n[2]);
-            }
-        }
-        SkinnedPosNormal expected;
-        std::memcpy(&expected, cpu.data() + stride * v, sizeof expected);
-        expect(near_v3({pos[0],pos[1],pos[2]}, expected.position, 0.001f), "GPU position parity");
-        expect(near_v3(ref_unit({normal[0],normal[1],normal[2]}), expected.normal, 0.001f), "GPU normal parity");
-    }
+    check_gpu_skin_parity(mesh, poses, stream, rows);
     mesh.set_bind_poses(std::vector<Matrix4>(5, Matrix4::identity()));
     poses.sparse = true;
     poses.valid.push_back(0);
@@ -334,6 +350,141 @@ void test_gpu_skin() {
     expect(!pack_gpu_skin_stream(mesh, stream), "oversize skeleton falls back");
 }
 
+void test_gpu_skin_affine() {
+    Mesh mesh;
+    init_basic_mesh(mesh, 3, true, true, std::vector<Matrix4>(2, Matrix4::identity()));
+    const uint8_t ids[] = {0,1, 0,1, 0,1};
+    // Exactly representable binary16 weights isolate palette math from stream quantization.
+    const float weights[] = {.5f,.5f, .25f,.75f, .75f,.25f};
+    mesh.set_channel(13, gfx::AttribFormat::UInt8, 2, ids, 3);
+    mesh.set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(weights), 3);
+    std::vector<GpuSkinVertex> stream;
+    expect(pack_gpu_skin_stream(mesh, stream), "pack shared vertices");
+    SkinBonePoses poses;
+    poses.valid = {1,1};
+    poses.poses = {Matrix4::identity(), Matrix4::scale(1,2,3)};
+    auto& bone = poses.poses[1];
+    std::vector<Vector4> rows;
+    expect(!pack_skin_palette(mesh, poses, rows), "nonuniform scale needs inverse-transpose normals");
+    bone.at(0, 1) = .375f;
+    bone.at(2, 3) = -.25f;
+    expect(pack_skin_palette(mesh, poses, rows, false), "no NORMAL input accepts finite affine shear and scale");
+    check_gpu_skin_parity(mesh, poses, stream, rows, 0, 0);
+    bone.at(3, 0) = .125f;
+    expect(!pack_skin_palette(mesh, poses, rows, false), "position-only rejects projective transforms");
+    bone.at(3, 0) = 0;
+    bone.at(2, 3) = std::numeric_limits<float>::infinity();
+    expect(!pack_skin_palette(mesh, poses, rows, false), "position-only rejects nonfinite transforms");
+
+    // Small uniform scale drift within 1e-4 squared-scale tolerance preserves normal parity.
+    bone = Matrix4::trs({.25f,0,0}, quat_axis_angle({0,0,1}, .1f), {1.00004f,1.00004f,1.00004f});
+    expect(pack_skin_palette(mesh, poses, rows), "tiny uniform scale drift within shared-scale tolerance");
+    check_gpu_skin_parity(mesh, poses, stream, rows, 1e-5f, .001f);
+    // Regression: 0.5 * I + 0.5 * (RotZ(180 deg) * Scale(1.5)) on normal (1,0,0) flips sign under
+    // direct linear blending (-0.25 -> -1) vs CPU inverse-transpose (+0.167 -> +1).
+    {
+        Mesh flip_mesh;
+        init_basic_mesh(flip_mesh, 1, true, false, std::vector<Matrix4>(2, Matrix4::identity()));
+        const float n_x[3] = {1.f, 0.f, 0.f};
+        flip_mesh.set_channel(1, gfx::AttribFormat::Float32, 3, reinterpret_cast<const uint8_t*>(n_x), 1);
+        const uint8_t flip_ids[] = {0, 1};
+        const float flip_w[] = {.5f, .5f};
+        flip_mesh.set_channel(13, gfx::AttribFormat::UInt8, 2, flip_ids, 1);
+        flip_mesh.set_channel(12, gfx::AttribFormat::Float32, 2, reinterpret_cast<const uint8_t*>(flip_w), 1);
+        std::vector<GpuSkinVertex> flip_stream;
+        expect(pack_gpu_skin_stream(flip_mesh, flip_stream), "pack opposite-rotation scale-mismatch vertex");
+        SkinBonePoses flip_poses;
+        flip_poses.valid = {1, 1};
+        flip_poses.poses = {Matrix4::identity(),
+                            Matrix4::trs({0,0,0}, quat_axis_angle({0,0,1}, 3.14159265f), {1.5f,1.5f,1.5f})};
+        std::vector<Vector4> flip_rows;
+        expect(!pack_skin_palette(flip_mesh, flip_poses, flip_rows),
+               "0.5*I + 0.5*(RotZ(180)*Scale(1.5)) rejects GPU normal palette to prevent reversed normal");
+        std::vector<uint8_t> cpu;
+        uint32_t stride = 0;
+        expect(skin_vertices_packed(flip_mesh, flip_poses, cpu, stride), "CPU inverse-transpose reference");
+        SkinnedPosNormal ref{};
+        std::memcpy(&ref, cpu.data(), sizeof ref);
+        expect(near_v3(ref.normal, {1.f, 0.f, 0.f}, .001f),
+               "CPU inverse-transpose normal points +X (direct palette would flip to -X)");
+        expect(pack_skin_palette(flip_mesh, flip_poses, flip_rows, false),
+               "position-only pass still accepts 0.5*I + 0.5*(RotZ(180)*Scale(1.5))");
+        check_gpu_skin_parity(flip_mesh, flip_poses, flip_stream, flip_rows, 0, 0);
+    }
+    bone = Matrix4::scale(1.2f,1.2f,1.2f);
+    expect(!pack_skin_palette(mesh, poses, rows), "mismatched uniform scales across shared vertices fall back");
+    expect(pack_skin_palette(mesh, poses, rows, false), "position-only ignores scale ratio");
+}
+
+void test_gpu_skin_groups() {
+    Mesh mesh;
+    init_basic_mesh(mesh, 4, true, true, std::vector<Matrix4>(5, Matrix4::identity()));
+    uint8_t ids[] = {2,0, 3,1, 0,2, 1,3};
+    uint8_t weights[] = {64,191, 128,127, 255,0, 192,63};
+    auto set_ids = [&] { mesh.set_channel(13, gfx::AttribFormat::UInt8, 2, ids, 4); };
+    set_ids();
+    mesh.set_channel(12, gfx::AttribFormat::UNorm8, 2, weights, 4);
+    std::vector<GpuSkinVertex> stream;
+    expect(pack_gpu_skin_stream(mesh, stream), "tangents and quantized influences support GPU skin");
+    SkinBonePoses poses;
+    poses.valid = {1,1,1,1,1};
+    poses.poses = {Matrix4::identity(), Matrix4::scale(2,2,2), Matrix4::scale(-1,1,1),
+                   Matrix4::scale(2,2,2.00001f), Matrix4::scale(1,2,3)};
+    std::vector<Vector4> rows;
+    expect(pack_skin_palette(mesh, poses, rows) && rows[6].x == -1 && rows[10].y == 2 && rows[12].x == 0,
+           "disjoint scales, reflection, small drift and unused nonuniform joint");
+    check_gpu_skin_parity(mesh, poses, stream, rows);
+    poses.valid[4] = 0;
+    expect(pack_skin_palette(mesh, poses, rows), "missing unused joint without sparse CPU plan");
+    poses.valid[3] = 0;
+    expect(!pack_skin_palette(mesh, poses, rows), "missing used joint");
+    poses.valid[3] = 1;
+    poses.poses[2] = Matrix4::scale(1,1,1.1f);
+    expect(!pack_skin_palette(mesh, poses, rows), "anisotropy within a group");
+    poses.poses[2] = Matrix4::identity();
+    poses.poses[2].m[4] = .01f;
+    expect(!pack_skin_palette(mesh, poses, rows), "sheared bone");
+    poses.poses[2] = Matrix4::identity();
+    ids[6] = 2;
+    set_ids();
+    expect(!pack_skin_palette(mesh, poses, rows), "mesh revision joins groups through a blended vertex");
+    ids[6] = 1;
+    set_ids();
+    uint16_t half[8];
+    for (int i = 0; i < 8; ++i) half[i] = unity_math::float_to_half(weights[i] / 255.f);
+    mesh.set_channel(12, gfx::AttribFormat::Float16, 2, reinterpret_cast<const uint8_t*>(half), 4);
+    expect(pack_gpu_skin_stream(mesh, stream) && pack_skin_palette(mesh, poses, rows), "half weights split groups again");
+}
+
+void benchmark_gpu_skin_groups() {
+    constexpr int count = 10000;
+    Mesh mesh;
+    init_basic_mesh(mesh, count, true, true, std::vector<Matrix4>(64, Matrix4::identity()));
+    std::vector<uint8_t> ids(count * 2), weights(count * 2, 127);
+    for (int i = 0; i < count; ++i) {
+        ids[2*i] = uint8_t(i % 64);
+        ids[2*i+1] = uint8_t((i + 2) % 64);
+    }
+    mesh.set_channel(13, gfx::AttribFormat::UInt8, 2, ids.data(), count);
+    mesh.set_channel(12, gfx::AttribFormat::UNorm8, 2, weights.data(), count);
+    SkinBonePoses poses;
+    poses.valid.assign(64, 1);
+    for (int i = 0; i < 64; ++i) poses.poses.push_back(i % 2 ? Matrix4::scale(2,2,2) : Matrix4::identity());
+    std::vector<Vector4> rows;
+    std::vector<uint8_t> cpu;
+    uint32_t stride = 0;
+    auto measure = [](auto run) {
+        expect(run(), "warm skin benchmark");
+        auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < 500; ++i) if (!run()) return -1.;
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 500;
+    };
+    const double cpu_us = measure([&] { return skin_vertices_packed(mesh, poses, cpu, stride); });
+    const double palette_us = measure([&] { return pack_skin_palette(mesh, poses, rows); });
+    std::printf("10000 vertices: CPU %.2f us (%zu bytes), palette %.2f us (%zu bytes)\n",
+                cpu_us, cpu.size(), palette_us, rows.size() * sizeof(Vector4));
+}
+
 void test_secondary_buffers() {
     using namespace gfx::gxm;
     gfx::Program vs;
@@ -341,6 +492,7 @@ void test_secondary_buffers() {
     expect(!supports_gpu_skin(&vs, 64, true), "absence is opt-out");
     expect(add_secondary_buffer(vs, 0, 3072, "") &&
            add_secondary_member(vs, 0, "u_SkinBones", 0, 4, 192, true), "anonymous palette reflection");
+    vs.inputs.insert(vs.inputs.begin(), {{gfx::Semantic::Position}, {gfx::Semantic::Normal}});
     expect(supports_gpu_skin(&vs, 64, true) && !supports_gpu_skin(&vs, 65, true) &&
            !supports_gpu_skin(&vs, 64, false), "shader capacity and switch");
     vs.inputs.pop_back();
@@ -2453,8 +2605,11 @@ void test_shared_skeleton_frame_pose_cache() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     test_gpu_skin();
+    test_gpu_skin_affine();
+    test_gpu_skin_groups();
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) benchmark_gpu_skin_groups();
     test_secondary_buffers();
     test_rigid_single_bone_any_k();
     test_skinning_math_parity();
