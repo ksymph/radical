@@ -151,6 +151,55 @@ void test_pack_cache_invalid_input() {
     CHECK(!cache.find(keys, 1));
 }
 
+void test_pack_cache_failed_fill_invalidates_occupied_slot() {
+    UbPackCache cache;
+    cache.init(16);
+
+    // Fill all kCap slots so the next pack_into_slot evicts slot 0 (which holds key = 100).
+    for (uint32_t i = 0; i < UbPackCache::kCap; ++i) {
+        const uint64_t k = 100u + i;
+        const uint8_t* p = cache.pack_into_slot(&k, 1, [&](uint8_t* dst) -> bool {
+            std::memset(dst, int(0x20 + i), 16);
+            return true;
+        });
+        CHECK(p != nullptr && p[0] == uint8_t(0x20 + i));
+    }
+
+    const uint64_t k_evicted = 100u;
+    const uint64_t k_other = 101u;
+    const uint64_t k_last = 100u + (UbPackCache::kCap - 1u);
+    CHECK(cache.find(&k_evicted, 1) != nullptr);
+    // Restore MRU to k_last so next (slot 0) != last and slot 0 is chosen for eviction.
+    CHECK(cache.find(&k_last, 1) != nullptr);
+
+    // Callback partially overwrites slot 0's buffer and fails (returns false).
+    const uint64_t k_failed = 999u;
+    const uint8_t* failed = cache.pack_into_slot(&k_failed, 1, [](uint8_t* dst) -> bool {
+        dst[0] = 0xEE;
+        dst[1] = 0xDD;
+        return false;
+    });
+    CHECK(failed == nullptr);
+    // Slot 0 must be invalidated: looking up the old key must miss instead of serving corrupted data.
+    CHECK(cache.find(&k_evicted, 1) == nullptr);
+    CHECK(cache.find(&k_failed, 1) == nullptr);
+
+    // Neighboring intact slots must remain valid with their original bytes.
+    const uint8_t* p_other = cache.find(&k_other, 1);
+    CHECK(p_other != nullptr && p_other[0] == 0x21 && p_other[15] == 0x21);
+    const uint8_t* p_last = cache.find(&k_last, 1);
+    CHECK(p_last != nullptr && p_last[0] == uint8_t(0x20 + UbPackCache::kCap - 1u));
+
+    // A subsequent valid pack into the invalidated slot succeeds cleanly.
+    const uint64_t k_fresh = 1000u;
+    const uint8_t* p_fresh = cache.pack_into_slot(&k_fresh, 1, [](uint8_t* dst) -> bool {
+        std::memset(dst, 0x5A, 16);
+        return true;
+    });
+    CHECK(p_fresh != nullptr && p_fresh[0] == 0x5A && p_fresh[15] == 0x5A);
+    CHECK(cache.find(&k_fresh, 1) == p_fresh);
+}
+
 void test_bound_ub_state() {
     BoundUbState st;
     CHECK(!st.matches1(1, 100));
@@ -186,9 +235,26 @@ void test_bound_ub_state() {
     st.set(5, kOver, BoundUbState::kMaxTrackedSlots + 1);
     CHECK(!st.matches(5, kOver, BoundUbState::kMaxTrackedSlots + 1));
 
-    st.set1(1, 100);
+    // clear() resets state cleanly.
+    st.set1(11, 1001);
+    CHECK(st.matches1(11, 1001));
     st.clear();
-    CHECK(!st.matches1(1, 100));
+    CHECK(!st.matches1(11, 1001));
+}
+
+void test_stream_direct_f32_specialized_sizes() {
+    std::vector<uint8_t> slots[1] = {std::vector<uint8_t>(128)};
+    for (size_t i = 0; i < slots[0].size(); ++i) slots[0][i] = uint8_t(i + 1);
+    const std::vector<DirectUniform> plan = {
+        {0, 0, 16, 0, 0},
+        {16, 16, 32, 0, 0},
+        {48, 48, 48, 0, 0},
+        {96, 64, 64, 0, 0},
+    };
+    uint8_t dst[160]{};
+    CHECK(stream_direct_f32(dst, plan, slots));
+    CHECK(std::memcmp(dst, slots[0].data(), 96) == 0);
+    CHECK(std::memcmp(dst + 96, slots[0].data() + 64, 64) == 0);
 }
 
 }  // namespace
@@ -199,7 +265,9 @@ int main() {
     test_coalesce_and_zero_gaps();
     test_direct_stream_boundaries();
     test_pack_cache_invalid_input();
+    test_pack_cache_failed_fill_invalidates_occupied_slot();
     test_bound_ub_state();
+    test_stream_direct_f32_specialized_sizes();
     if (g_failures == 0) {
         std::printf("PASS: gxm_uniform_cache_test\n");
         return 0;
