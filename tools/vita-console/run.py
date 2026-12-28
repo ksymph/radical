@@ -20,8 +20,9 @@ tools/recovered/vita_emu.sh (a game) and tools/vita-engine/emu.sh (the engine pr
     python -I tools/vita-console/run.py --host <ip> restore-saves <backup-dir> [--product <name>] [--clear-existing]
 
 The host is given, with no default, and must be a console the local config lists (docs/local-config.md), and every
-console connection runs inside that console's own lock (Radical's `tools/vita-console/lock.py run vita-device ...`,
-started with device.wrapper_env(host); tools/vita-console/device.py checks the receipt before every connection).
+console connection runs inside that console's own lock. For game, probes or restore-saves, wrap the command above
+in `python -I tools/vita-console/lock.py run vita-device "<holder>: <purpose>" --host <ip> --wait 1800 --`.
+Use the same IP for both commands. The ab runner manages its own locks (docs/vita-console.md).
 Publishing staged data takes the same lock, so nothing a run reads changes under it. Before anything else a run
 settles what earlier runs and stagings left (device.settle_runs, device.reconcile). It writes a run marker for the
 title before it launches it, and removes it only once the title is seen quit, also when the run fails or its

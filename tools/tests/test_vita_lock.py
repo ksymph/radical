@@ -50,6 +50,61 @@ class Lock(unittest.TestCase):
         return subprocess.run([sys.executable, "-I", str(LOCK_PY), *args], env=self.env, capture_output=True,
                               text=True, timeout=timeout)
 
+    def configure_pair(self, fallback=False):
+        config = self.d / "local.json"
+        first, second = "192.0.2.10", "192.0.2.11"
+        entries = {first: {"lock": self.env["VITA_DEVICE_LOCK"]}, second: {"lock": str(self.d / "b.lock")}}
+        if fallback:
+            entries[second]["only_while_held"] = first
+        config.write_text(json.dumps({"consoles": entries}), encoding="utf-8")
+        self.env["RADICAL_LOCAL_CONFIG"] = str(config)
+        return first, second
+
+    def test_host_selects_configured_lock_and_gives_a_valid_receipt(self):
+        first, second = self.configure_pair()
+        # The caller's VITA_DEVICE_LOCK names the first console, but the run requests the second.
+        probe = """import importlib.util, sys
+spec = importlib.util.spec_from_file_location('device', sys.argv[1])
+device = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(device)
+print(device.require_lock(sys.argv[2]))
+try:
+    device.require_lock(sys.argv[3])
+except device.Failed:
+    sys.exit(7)
+"""
+        r = self.lock_py("run", "vita-device", "alice: test", "--host", second, "--",
+                         sys.executable, "-I", "-c", probe, str(TOOLS / "device.py"), second, first)
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertIn(str(self.d / "b.lock"), r.stdout)
+        self.assertFalse((self.d / "b.lock").exists())
+        self.assertFalse((self.d / "vita-device.lock").exists())
+
+    def test_host_rejects_unlisted_and_wrong_lock_kind(self):
+        first, _ = self.configure_pair()
+        for args in (("take", "vita-device", "alice: test", "--host", "192.0.2.99"),
+                     ("take", "vita3k-3", "alice: test", "--host", first),
+                     ("status", "--host", "")):
+            with self.subTest(args=args):
+                r = self.lock_py(*args)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertFalse(list(self.d.rglob("*.lock")))
+
+    def test_host_fallback_admission_and_release(self):
+        first, second = self.configure_pair(fallback=True)
+        take = ("take", "vita-device", "alice: test", "--host", second)
+        self.assertEqual(self.lock_py(*take).returncode, 2)
+        self.assertEqual(self.lock_py("take", "vita-device", "bob: busy", "--host", first).returncode, 0)
+        self.assertEqual(self.lock_py(*take).returncode, 0)
+        self.assertEqual(self.lock_py("release", "vita-device", "bob", "--host", first).returncode, 0)
+        r = self.lock_py("status", "--host", second)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("alice: test", r.stdout)
+        self.assertNotIn(self.env["VITA_DEVICE_LOCK"], r.stdout)
+        self.assertEqual(self.lock_py("wait", "vita-device", "--host", second).returncode, 75)
+        self.assertEqual(self.lock_py("release", "vita-device", "alice", "--host", second).returncode, 0)
+        self.assertFalse((self.d / "b.lock").exists())
+
     def test_default_files_are_the_shared_ones(self):
         kit = Path.home() / "AppData" / "Local" / "vita-port-kit"
         self.assertEqual(lock.path("vita-device", env={}), kit / "vita-device.lock")
@@ -80,11 +135,7 @@ class Lock(unittest.TestCase):
     def test_fallback_refused_inside_the_other_consoles_run(self):
         """device.py's only_while_held on real processes: a run that holds the primary console's lock (its lock.py is
         an ancestor) is refused the fallback console; the primary being held by that very run isn't "busy"."""
-        config = self.d / "local.json"
-        config.write_text(json.dumps({"consoles": {
-            "192.0.2.10": {"lock": self.env["VITA_DEVICE_LOCK"]},
-            "192.0.2.11": {"lock": str(self.d / "b.lock"), "only_while_held": "192.0.2.10"}}}), encoding="utf-8")
-        self.env["RADICAL_LOCAL_CONFIG"] = str(config)
+        self.configure_pair(fallback=True)
         code = ("import importlib.util, sys\n"
                 "s = importlib.util.spec_from_file_location('d', sys.argv[1])\n"
                 "d = importlib.util.module_from_spec(s)\n"

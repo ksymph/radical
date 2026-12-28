@@ -2,6 +2,17 @@
 
 Builds, packages, runs, and profiles a game pack ([game-pack.md](game-pack.md)) for PS Vita (Vita3K and real consoles) using `dn2cpp` — Radical's only ARMv7 AOT backend (`build.py --arch armv7` refuses `--backend il2cpp`, `vita_target: 10`).
 
+## Before building
+
+For a command-line VPK build, configure [your Linux Docker host](local-config.md#set-up-a-vita-build-host). The default `--arch armv7` pipeline runs the remote `vpk` stage after generating the local package. To stop at the package without a build host, request the local stages explicitly. Use the same port options when continuing the build.
+
+```sh
+python -I tools/recovered/build.py --pack <pack> --work <dir> --arch armv7 recover repair link il2cpp package
+python -I tools/recovered/build.py --pack <pack> --work <dir> --arch armv7 vpk
+```
+
+Use the install configured by the pack or supply `--game` with both commands. Optional Vita3K shader precompilation also needs the [emulator settings](local-config.md). The second command holds a build lock on the Linux host. Leave the engine sources unchanged until it finishes. To deploy an existing VPK, follow the [console instructions](vita-console.md).
+
 ## Key files
 
 | Path | Role |

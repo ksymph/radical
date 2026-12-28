@@ -4,7 +4,9 @@ Tools for deploying and running Radical VPKs on real PS Vita hardware over vitac
 
 ## Hardware locking (mandatory)
 
-Every console operation runs under `tools/vita-console/lock.py run vita-device ...` with `VITA_DEVICE_LOCK` set via `device.wrapper_env(host)`. `device.Console` only accepts hosts configured in [local-config.md](local-config.md) (`consoles`), refuses unlisted hosts or mismatched lock receipts before connecting, and verifies `RADICAL_LOCKS` (or `RUB_LOCKS`), `VITA_DEVICE_LOCK`, and the live lock PID. Never pass a default host address.
+On the Windows PC running the tools, [configure each console and its lock](local-config.md#set-up-shared-devices). Use the same explicit address for `lock.py --host` and the command after `--`. The wrapper uses `device.wrapper_env(host)` to select the configured lock, waits for it, runs the command and releases the lock on exit. A timeout returns exit code 75. Use `status --host <console>` to check the holder without contacting the device.
+
+Port scripts that launch `lock.py` with `env=device.wrapper_env(host)` already select the right file. Either way, `device.Console` checks the allowed address, lock path and live process receipt before connecting. A manual `take` only reserves the lock. Use `run` for a command that talks to the console.
 
 ## Files
 
@@ -18,22 +20,27 @@ Every console operation runs under `tools/vita-console/lock.py run vita-device .
 
 ## Commands
 
+Use Git Bash for the examples. Replace the angle brackets and their contents, including both occurrences of `<console>`. Run `ab` directly. It acquires each console's lock itself.
+
+Free-space and file hash checks require a local copy of `work/vita-console/radical_console_agent.vpk`. Build it once in this checkout using [your own build host](local-config.md#set-up-a-vita-build-host). The tools install the agent on demand. The engine probe VPK is needed only for `probes`.
+
 ```sh
 bash tools/vita-console/build.sh    # console agent, once
 bash tools/vita-engine/build.sh     # probe VPK
 
-python -I tools/vita-console/lock.py run vita-device "<who>: df" --wait 1800 -- \
+python -I tools/vita-console/lock.py status --host <console>
+python -I tools/vita-console/lock.py run vita-device "<who>: df" --host <console> --wait 1800 -- \
     python -I tools/vita-console/device.py --host <console> df ux0:
 
-python -I tools/vita-console/lock.py run vita-device "<who>: probes" --wait 1800 -- \
+python -I tools/vita-console/lock.py run vita-device "<who>: probes" --host <console> --wait 1800 -- \
     python -I tools/vita-console/run.py --host <console> probes --vpk work/vita-engine/out/radical_vita.vpk \
         --out work/vita-console/probes [--keep-cache]
 
-python -I tools/vita-console/lock.py run vita-device "<who>: game" --wait 1800 -- \
+python -I tools/vita-console/lock.py run vita-device "<who>: game" --host <console> --wait 1800 -- \
     python -I tools/vita-console/run.py --host <console> game --vpk <vpk> --out <dir> \
         --frames 2400 --seconds 900 --env RADICAL_FIXED_DT=1 --env RADICAL_RENDER_SHOT=1200,2399 \
         [--input <script>] [--calls <file>] [--system-language English|--no-system-language] \
-        [--keep-cache] [--clear-saves] [--real-saves|--clear-real-saves] [--save-backup-dir <dir>] \
+        [--keep-cache] [--clear-saves] [--save-backup-dir <dir>] \
         [--deploy auto|full|none] [--screen off|on]
 
 python -I tools/vita-console/run.py --host <console-a>,<console-b> ab --vpk <vpk> --out <dir> \
@@ -42,7 +49,7 @@ python -I tools/vita-console/run.py --host <console-a>,<console-b> ab --vpk <vpk
     [--expect-build-id <id>] [--expect-data-sha <hex>] [--expect-shader-sha <hex>] \
     [--allow-stage-diff] [--allow-data-diff] [--wait 1800]
 
-python -I tools/vita-console/lock.py run vita-device "<who>: restore-saves" --wait 1800 -- \
+python -I tools/vita-console/lock.py run vita-device "<who>: restore-saves" --host <console> --wait 1800 -- \
     python -I tools/vita-console/run.py --host <console> restore-saves <backup-dir> [--product <name>] [--clear-existing]
 ```
 
