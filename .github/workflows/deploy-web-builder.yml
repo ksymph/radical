@@ -1,0 +1,21 @@
+name: Deploy browser VPK builder
+on:
+  workflow_call:
+
+permissions:
+  pages: write
+  id-token: write
+
+jobs:
+  deploy:
+    if: github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}web/
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
