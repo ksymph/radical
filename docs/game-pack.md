@@ -24,7 +24,8 @@ Ports check these keys via `tools/port_locate.py` before invoking Radical tools:
 - `vita_target` (10): external local config for consoles/host, `dn2cpp`-only ARMv7 backend, `vita.cg_programs`, trophies/LiveArea, `Radical.Runtime.Target()`, `vita.gc_time_slice_ms` (default 3 ms incremental), `ux0:radical-data/` staging paths ([vita-game.md](vita-game.md)).
 - `texture_pack` (8): frozen `LoadImage` pack format ([texture-pack.md](texture-pack.md)).
 - `texture_subst` (3): whole-texture substitution including `P4_ABGR`/`P8_ABGR` and pre-swizzled DXT ([texture-subst.md](texture-subst.md)).
-- `web_builder` (6): frozen browser VPK base (`tools/web-builder/`).
+- `web_builder` (6): browser VPK base (`tools/web-builder/`).
+- `web_site` (1): [browser builder site staging, worker runtime and Pages deployment](web-builder.md).
 - `scene_cuts` (1): offline dead-subtree stripping, rules/manifest format 2 ([scene-cuts.md](scene-cuts.md)).
 - `port_helpers` (1): `tools/port_locate.py`, bundled repair engine (`tools/recovered/engine`), and `PlatformStubs`.
 

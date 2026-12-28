@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { gzipSync } from 'node:zlib';
+const web = process.argv[2];
+const { browserWorkerCount, unpackLlvm } = await import(web + 'browser_compile.js');
+const { sha256Hex, attachCoordinatorWorker } = await import(web + 'py_runtime.js');
+const { verifyInstall } = await import(web + 'verify.js');
+const { buildVpk, writePackage } = await import(web + 'package.js');
+const { encodeBlocks } = await import(web + 'dxt.js');
+
+const big = { hardwareConcurrency: 24, deviceMemory: 8 };
+assert.equal(browserWorkerCount(big), 8);
+assert.equal(browserWorkerCount({ hardwareConcurrency: 24, deviceMemory: 0 }), 4);
+assert.equal(browserWorkerCount({ ...big, managedHeapLive: true }), 4);
+assert.equal(browserWorkerCount({ hardwareConcurrency: 10, deviceMemory: 8 }), 5);
+assert.equal(browserWorkerCount({ hardwareConcurrency: 16, deviceMemory: 2 }), 1);
+const llvm = Uint8Array.of(1, 2, 3);
+const spec = { size: 3, sha256: await sha256Hex(llvm) };
+assert.deepEqual(await unpackLlvm(gzipSync(llvm), spec), llvm);
+await assert.rejects(unpackLlvm(gzipSync(llvm), { ...spec, sha256: '0'.repeat(64) }), /SHA-256/);
+await assert.rejects(unpackLlvm(gzipSync(llvm), null), /Missing/);
+const out = new Uint8Array(8);
+encodeBlocks(new Uint8Array(64).fill(255), 4, 4, 'DXT1', out);
+assert.deepEqual([...out], [0, 0, 255, 255, 85, 85, 85, 85]);
+
+const listeners = {};
+const client = attachCoordinatorWorker({
+  addEventListener: (key, fn) => { listeners[key] = fn; }, postMessage() {}, terminate() {},
+}, { onLine: () => assert.fail('late progress') });
+const pending = client.call('prepare', []);
+client.terminate();
+await assert.rejects(pending, /stopped/);
+listeners.message({ data: { event: 'line' } });
+
+const file = (name, bytes) => ({ webkitRelativePath: 'Chosen/' + name, arrayBuffer: async () => bytes });
+const a = Uint8Array.of(1), b = Uint8Array.of(2);
+const x = await sha256Hex(a), y = await sha256Hex(b);
+const game = { binary: 'dll', metadata: 'meta', builds: [
+  { name: 'one', binary: x, metadata: x }, { name: 'two', binary: y, metadata: y },
+] };
+await assert.rejects(verifyInstall(game, [file('dll', a), file('meta', b)]), /supported build/);
+assert.equal((await verifyInstall(game, [file('dll', b), file('meta', b)])).build.name, 'two');
+const mono = { builds: [{ name: 'mono', files: { 'M/A.dll': x } }] };
+assert.equal((await verifyInstall(mono, [file('M/A.dll', a)])).build.name, 'mono');
+await assert.rejects(verifyInstall(mono, [file('M/A.dll', a), file('M/A.dll', b)]), /one game/);
+
+globalThis.self = { postMessage() {} };
+await import(web + 'translate.js');
+assert.equal(typeof self.onmessage, 'function');
+const target = { async createWritable() {
+  return { async write(data) { process.stdout.write(data); }, async close() {} };
+} };
+const entries = [['eboot.bin', Buffer.from('program')], ['radical-game.txt', a],
+  ['sce_sys/param.sfo', b], ['Data/level0', new Blob(['level'])]];
+await assert.rejects(writePackage(target, [...entries, ['EBOOT.BIN', a]]), /Duplicate/);
+await assert.rejects(writePackage(target, entries.slice(1)), /Missing/);
+// Only the network and the WASM workers are substituted. Exercise the
+// actual request order, worker disposal, pinned DLL selection and ZIP output.
+let live = false;
+const requests = [];
+globalThis.Worker = class {
+  constructor() {
+    assert.equal(live, false);
+    live = true;
+    this.events = {};
+  }
+  addEventListener(type, callback) { this.events[type] = callback; }
+  terminate() { live = false; }
+  postMessage({ fn, args, id }, transfer) {
+    requests.push(fn);
+    const byte = () => Uint8Array.of(1);
+    let result;
+    if (fn === 'prepare') {
+      result = { entries: entries.slice(3) };
+    } else if (fn === 'buildManaged') {
+      assert.deepEqual(args[0].managedDlls.map(([name]) => name), ['A.dll']);
+      assert.equal(transfer.length, 1);
+      result = { generatedH: byte(), cppFiles: new Map([['a.cpp', byte()]]),
+        headersGz: byte(), sdkGz: byte(), llvmGz: byte(), vecWasm: byte() };
+    } else if (fn === 'buildEboot') {
+      assert.equal(transfer.length, 6);
+      result = { ebootBytes: Buffer.from('program') };
+    }
+    this.events.message({ data: { id, result } });
+  }
+};
+globalThis.fetch = async path => {
+  if (path === 'base/base-manifest.json') return Response.json({
+    files: ['radical-game.txt', 'sce_sys/param.sfo'].map(name =>
+      ({ path: 'vpk/' + name, size: 1, sha256: x })),
+  });
+  return new Response(a);
+};
+const install = await verifyInstall(mono, [file('M/A.dll', a), file('M/Unused.dll', b)]);
+await buildVpk(target, { managed_dir: 'M' }, install, () => {});
+assert.equal(live, false);
+assert.deepEqual(requests, ['prepare', 'prepareManaged', 'buildManaged', 'buildEboot']);

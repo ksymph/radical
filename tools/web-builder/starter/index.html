@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Radical for PS Vita</title>
+<link rel="stylesheet" href="style.css">
+<header><span class="brand">Radical</span><span class="product">PS Vita</span></header>
+<main>
+  <article class="builder">
+    <div class="controls">
+      <div>
+        <h2 id="title">Check your game folder</h2>
+        <p id="status" role="status">Loading supported builds…</p>
+      </div>
+      <div class="actions">
+        <input id="folder" type="file" webkitdirectory multiple hidden>
+        <button id="save" hidden>Save VPK</button>
+        <button id="drop" disabled>Choose folder</button>
+      </div>
+    </div>
+    <div class="requirements"><span>Files stay on this device</span><span id="mode"></span></div>
+  </article>
+  <section class="guide">
+    <section><h2>Supported builds</h2><ul id="builds"></ul></section>
+    <section><h2>Which folder?</h2><p id="help"></p></section>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</html>
