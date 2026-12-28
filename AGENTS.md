@@ -1,6 +1,6 @@
 # Working in this repo
 
-Radical is an open Unity-compatible runtime for the PS Vita and PC. It loads a game's shipped Unity data and runs the game's own code. Start with `docs/plan.md`.
+Radical is an open Unity-compatible runtime for the PS Vita and PC. It loads a game's shipped Unity data and runs the game's own code. Start with `docs/plan.md`. For port work, use the [port workflow](docs/port-workflow.md) as a guide. Aim for PC parity with Unity before tuning Vita performance. Make engine fixes [testable without the game](docs/gate.md#engine-fixes-from-ports).
 
 ## On the user's PC
 
