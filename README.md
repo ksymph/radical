@@ -43,7 +43,13 @@ This repository contains no game files. Radical reads your own copy of the game 
 
 Use the linked port to prepare your game, then build and run Radical on [Windows](AGENTS.md#build-and-run), [Linux](docs/linux.md) or [PS Vita](docs/vita-game.md).
 
-To port a new game, the most practical starting point is pointing your coding agent at this repository, then iterating on the PC build before targeting PS Vita. Because Radical's core is plain C++17 with `dn2cpp`, it is also a solid base for targets beyond PS Vita (Nintendo Switch, ARM Linux / PortMaster, Android, WebAssembly).
+### Start a new port
+
+**[Use the Radical port template](https://github.com/xob0t/radical-port-template/generate)** to create a repository for your game. Follow the [setup instructions](https://github.com/xob0t/radical-port-template#first-checkout) to detect Mono or IL2CPP, generate a [game pack](docs/game-pack.md) and stage a browser install checker. The template includes commands to build and test on PC before targeting PS Vita.
+
+Once your port works, follow the [browser VPK builder guide](docs/web-builder.md) to let players build a VPK locally from their own game files.
+
+Because Radical's core is plain C++17 with `dn2cpp`, it is also a solid base for targets beyond PS Vita (Nintendo Switch, ARM Linux / PortMaster, Android, WebAssembly).
 
 [Architecture and roadmap](docs/plan.md) · [Game packs](docs/game-pack.md) · [Contributing](AGENTS.md)
 
