@@ -67,12 +67,14 @@ def stage_assets(site, *, port, files, aot_module=None, port_py=None, radical_py
     if aot_module:
         shutil.copy2(port / "tools/web-aot" / aot_module, web / aot_module)
     modules = list(RADICAL_JS)
+    if mono or aot_module:
+        modules.append("dotnet_aot.mjs")
     if mono:
         modules.extend(("mono_aot.mjs", "mono_worker.js"))
     if dxt:
         modules.append("dxt.js")
     if py_runtime:
-        modules.append("py_runtime.js")
+        modules.extend(("py_runtime.js", "browser_build.js"))
     for name in modules:
         shutil.copy2(BUILDER / name, web / name)
 

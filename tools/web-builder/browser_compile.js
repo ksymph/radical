@@ -25,13 +25,11 @@ export async function unpackLlvm(bytes, spec) {
 }
 
 export function browserWorkerCount({
-  managedHeapLive = false,
   hardwareConcurrency = globalThis.navigator?.hardwareConcurrency || 4,
   deviceMemory = globalThis.navigator?.deviceMemory || 0,
 } = {}) {
-  // Each Clang instance owns a WASM heap. Reserve room for the translator
-  // when compiling in the same worker that ran .NET.
-  if (!managedHeapLive && deviceMemory >= 8 && hardwareConcurrency >= 8) {
+  // The translator has been released. Each Clang instance owns a WASM heap.
+  if (deviceMemory >= 8 && hardwareConcurrency >= 8) {
     return Math.min(8, Math.floor(hardwareConcurrency / 2));
   }
   return recommendWorkerCount({ maxWorkers: 4, hardwareConcurrency, deviceMemory: deviceMemory || 8 });
@@ -48,7 +46,7 @@ export function compileInBrowser({
   return buildVitaEboot({ ...build, compilePool, extraCcFlags });
 }
 
-// Run in a fresh worker after disposing of the managed translator and Pyodide.
+// Run in a fresh worker after disposing of the managed translator.
 export async function compileTranslated({
   generatedH, cppFiles, headersGz, sdkGz, llvmGz, vecWasm, llvmUncomp,
 }, { line = () => {}, step = () => {} } = {}) {

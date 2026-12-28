@@ -10,7 +10,6 @@ const { encodeBlocks } = await import(web + 'dxt.js');
 const big = { hardwareConcurrency: 24, deviceMemory: 8 };
 assert.equal(browserWorkerCount(big), 8);
 assert.equal(browserWorkerCount({ hardwareConcurrency: 24, deviceMemory: 0 }), 4);
-assert.equal(browserWorkerCount({ ...big, managedHeapLive: true }), 4);
 assert.equal(browserWorkerCount({ hardwareConcurrency: 10, deviceMemory: 8 }), 5);
 assert.equal(browserWorkerCount({ hardwareConcurrency: 16, deviceMemory: 2 }), 1);
 const llvm = Uint8Array.of(1, 2, 3);
@@ -53,6 +52,23 @@ const entries = [['eboot.bin', Buffer.from('program')], ['radical-game.txt', a],
   ['sce_sys/param.sfo', b], ['Data/level0', new Blob(['level'])]];
 await assert.rejects(writePackage(target, [...entries, ['EBOOT.BIN', a]]), /Duplicate/);
 await assert.rejects(writePackage(target, entries.slice(1)), /Missing/);
+// A failed lazy base fetch leaves the target uncommitted and can be retried.
+const calls = [];
+const sink = { async createWritable() {
+  return {
+    async write() {}, async close() { calls.push('close'); }, async abort() { calls.push('abort'); },
+  };
+} };
+await assert.rejects(writePackage(sink, [...entries, ['base', async () => { throw Error('stale'); }]]), /stale/);
+const size = await writePackage(sink, entries, {
+  onEntry: name => calls.push(name),
+  onChunk: (name, phase, n) => calls.push([name, phase, n]),
+  onFinish: () => calls.push('finish'),
+});
+assert.ok(size > 0);
+assert.deepEqual(calls, ['abort', ...entries.map(([name]) => name),
+  ['Data/level0', 'hash', 5], ['Data/level0', 'write', 5], 'finish', 'close']);
+
 // Only the network and the WASM workers are substituted. Exercise the
 // actual request order, worker disposal, pinned DLL selection and ZIP output.
 let live = false;
@@ -94,3 +110,6 @@ const install = await verifyInstall(mono, [file('M/A.dll', a), file('M/Unused.dl
 await buildVpk(target, { managed_dir: 'M' }, install, () => {});
 assert.equal(live, false);
 assert.deepEqual(requests, ['prepare', 'prepareManaged', 'buildManaged', 'buildEboot']);
+const { inWorker } = await import(web + 'browser_build.js');
+await assert.rejects(inWorker('translate.js', {}, async () => { throw Error('bad input'); }), /bad input/);
+assert.equal(live, false);

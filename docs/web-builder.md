@@ -42,7 +42,17 @@ Use `web_site.stage_assets` inside the port's temporary site directory. Supply a
 
 - `dxt=True` includes the block encoder. `py_runtime=True` includes verified Python setup, worker messaging, cancellation and bounded WORKERFS read buffering.
 - `mono=True` adds the shared .NET loader and direct-Mono worker. `bindMonoWorker` accepts the framework path, source prefix, loader and optional .NET boot inventory validator. Ports can replace stages for Rewind, older Unity versions or custom data processing.
-- `browser_compile.js` shares archive limits by artifact type, LLVM verification, Clang pool setup and compiler flags. After releasing .NET, desktops reporting at least 8 GiB and eight logical CPUs use one worker per two CPUs up to eight. With a live managed heap, smaller hardware or unknown memory the cap is four, further limited by reported memory and CPUs. Dispose of translator and data workers before compiling when possible.
+- `browser_compile.js` shares archive limits by artifact type, LLVM verification, Clang pool setup and compiler flags. After releasing .NET, desktops reporting at least 8 GiB and eight logical CPUs use one worker per two CPUs up to eight. On smaller machines or when memory is unknown the cap is four, further limited by reported memory and CPUs.
+
+### Using a custom translator
+
+Set `aot_module` to stage the port adapter alongside `dotnet_aot.mjs`. Call `loadDotnetAot(frameworkBaseUrl, invoke, options)` with the verified framework inventory and resource reader. The loader prepares the BCL and optional scene hints. In `invoke(context, inputs)`, write port inputs with `context.writeTree` and call the managed export. Return `{ rc }` or `{ rc, outputs: { key: path } }` for additional files needed by the data worker. The loader reads those files alongside `generated.h` and the C++ sources before removing the temporary directory.
+
+With `py_runtime=True`, `browser_build.js` provides three operations for custom UIs.
+
+1. Run the translator with `inWorker(script, events, run)`. The callback receives a worker client. The worker terminates on success and on failure.
+2. Keep extra outputs on the page. Pass the generated sources and compressed toolchain to `compileSources(script, events, sources)`. Its fresh worker handles `buildEboot` with `compileTranslated`. This releases the managed heap before unpacking LLVM or starting Clang.
+3. Call `writePackage(fileHandle, entries, progress)` with pairs of destination name and bytes, Blob or async reader. The writer checks names before opening the destination, streams local files, and aborts an incomplete write. Optional `onEntry`, `onChunk` and `onFinish` callbacks report progress.
 
 ## Pages and tests
 
