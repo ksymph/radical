@@ -33,6 +33,30 @@ Use your branch's merge-base with `origin/main` (`--tier smoke` while iterating)
 
 Include the gate table, route rationale, and any expected DIFFs in the PR. A reduced Colab result cannot establish rendering parity. Without an active integration batch runner, retain full gates for behaviour changes.
 
+## Engine fixes from ports
+
+When the [port workflow](port-workflow.md) exposes a Radical bug, open a focused PR against [xob0t/radical](https://github.com/xob0t/radical)'s `main`. Check the target repository explicitly when working from a fork. Keep game-specific fixes and routes in the port and link the two PRs. A maintainer should be able to reproduce the failure without the game, its saves or your local checkout.
+
+1. **Reduce the failure.** Identify the first differing operation and write the smallest failing test using original code and synthetic inputs. For example, reduce a dropped menu press to the pad connection, press, latch and release sequence. Assert the observed transition count. Remove game classes, private paths, extracted assets and generated code.
+2. **Establish the expected result.** For a Unity behavior difference, add a [conformance probe](conformance.md#adding-a-probe) and record the golden in Unity. See the [animation curve probe](../tests/conformance/unity/Assets/Conformance/Probes/AnimationCurveProbe.cs), [case](../tests/conformance/cases/animation-curve.json) and [golden](../tests/conformance/goldens/animation-curve.txt). For an engine-only invariant, use a focused native or tooling test. For hardware-only faults, provide a minimal probe with expected readings and the target that reproduced it.
+3. **Run the same test twice.** Apply the test alone to the base and show the failing assertion. Apply the fix and show the pass. Include prerequisites and commands from the repository root. Identify any required probe player, SDK, feature flags or hardware. `conformance.py check` verifies the case inventory. Only a run of the case verifies behavior. Report skipped tests explicitly.
+4. **Check scope.** Look for sibling callers, run the [appropriate gate](#pr-policy) and report intentional differences. If a required registered game or device is unavailable, identify the missing coverage for the integration owner. Keep the independent regression runnable.
+
+For example, run the [native input test](../tests/input/input_test.cpp) on Windows with the [PC toolchain](../AGENTS.md#build-and-run) and no game install.
+
+```sh
+cmake -G Ninja -B build
+cmake --build build --target radical_input_test
+ctest --test-dir build -R "^input$" --no-tests=error --output-on-failure
+```
+
+### Include in the PR
+
+- **Failure and cause** - expected behavior, actual behavior, affected platforms and the first differing operation.
+- **Reproduce without the game** - test name, prerequisites, exact commands and the failing base and passing fixed results.
+- **Scope and checks** - why the fix belongs in Radical, other affected callers, gate table, limitations and any port PR.
+- **Port evidence** - optional route and observations for people who own the game. Keep the reviewer's primary check independent of that route.
+
 ## Checks without game runs
 
 - **Vita check (`--vita on|off`):** Runs each game's `vita.build` stages through `dn2cpp` ARMv7 transpile (`recover repair link il2cpp`, never `vpk`) in `gate-src`. Runs in `full`, and in `tooling`/`smoke`/`fast` when GameAssembly inputs or the `dn2cpp` pin change (cached under `<cache>/vita/<game>/<key>.json`).

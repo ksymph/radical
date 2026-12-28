@@ -1,5 +1,7 @@
 # Port a game with Radical
 
+**Get the game working on PC, compare it with Unity, then optimize on Vita.** Keep the PC route as the baseline for every later change.
+
 Use this workflow when starting a port, resuming one or investigating a regression. For a focused fix, reproduce the failing step and check the affected routes. Repeat earlier steps only if their inputs changed or the evidence is missing.
 
 Read the port's instructions, [Radical's rules](../AGENTS.md) and [engine plan](plan.md). Use the port's own commands when present. The `port.py` examples below run from a [template checkout](https://github.com/xob0t/radical-port-template) with Radical beside it or `RADICAL_ROOT` set. Set `GAME_ROOT` to the install for the build and run examples. Run `tools/` commands from Radical. Replace angle-bracket arguments with local values.
@@ -55,7 +57,26 @@ Turn the result into a repeatable test. Save the route and assertions in the por
 
 **Ready when** the action succeeds from a clean sandbox, the control run lacks the result and repeated runs reach the same checkpoint.
 
-## 4. Find the first divergence and expand coverage
+## 4. Establish PC parity with Unity
+
+Set up a **Unity oracle** in the port. An oracle is an independent record of what Unity did on the same input. Repeating a Radical run proves repeatability. It cannot tell you whether the behavior matches Unity.
+
+1. **Define the cases.** Start with the action and control from step 3. Give each case an ID, starting state, route, event to match, expected outcome and comparison rules. Set tolerances before examining the candidate.
+2. **Collect references.** Import trusted Unity captures for the matching build, or record them in an authorized Unity development project with a route driver. Keep raw captures in `work/unity-oracle/`, separate from Radical output. Commit the driver, importer and assertions in the port. Never use Radical output as Unity evidence.
+3. **Pair observations.** Record build, scene, save fixture, resolution, clock and seed where available. Align by an observed event such as the first controllable frame. Compare state transitions and event order first, then positions, camera, UI, images and audio cues. Record unavailable channels. A single screenshot cannot establish input, timing or audio parity.
+4. **Check the control.** Run the control through the same check. Removing the only confirm press should leave the menu open. If both runs enter gameplay, fix the starting state or assertion. Save the first differing event and both observations.
+
+For example, a port could record these results in its plan. The values are illustrative.
+
+| Case | Unity reference | Radical PC | Verdict |
+| --- | --- | --- | --- |
+| Confirm, release, move | One confirm event, player moves | Two confirm events | Fail at second event |
+| Move without confirm | Menu stays open | Menu stays open | Pass |
+| Reload sandbox save | No capture | Checkpoint restored | Unverified |
+
+See [SIGNALIS reference import](https://github.com/xob0t/signalis-radical/tree/main/tools/unity_oracle) and [Rubinite's visual and performance checks](https://github.com/xob0t/rubinite-radical/blob/main/tools/preflight_sweep.py). If you lack a matching Unity capture, keep testing on PC. Request the smallest missing capture with a build label, starting state, input sequence and event to record. A synthetic [conformance probe](conformance.md) can establish an API's behavior independently of the game.
+
+### Find the first divergence
 
 Add routes for ordinary gameplay, the busiest encounter, pause and resume, scene transitions, death and retry, and saving and reloading a sandbox save where applicable. Include the later phase that spawns a second wave or changes the UI. Record which cases a scene shortcut skips. Exercise the normal path too.
 
@@ -66,20 +87,20 @@ Add routes for ordinary gameplay, the busiest encounter, pause and resume, scene
 | State agrees but the picture differs | Match camera, scene, pose and frame. Use [back-buffer captures and draw logs](run-harness.md) to narrow the difference to the first wrong draw, material, pass or UI layer. |
 | Only the device fails | Verify the installed build and staged files first. Check Vita-only guards, shader misses, texture format, memory pressure and audio streaming against the same action on PC. |
 
-Keep original Unity evidence separate from Radical baselines. Use existing trusted captures or a permitted development project. Align by observed events when frame clocks differ. Label missing references as unverified. See [SIGNALIS reference import](https://github.com/xob0t/signalis-radical/tree/main/tools/unity_oracle) and [Rubinite's visual and performance checks](https://github.com/xob0t/rubinite-radical/blob/main/tools/preflight_sweep.py).
+When a fix changes a replacement, shader, prefab rule or optimization, inspect the other callers and assets that use it. Preserve a failing case, fix the cause and replay affected routes. Keep game policy in the port. For an engine bug, [submit a game-independent regression to Radical](gate.md#engine-fixes-from-ports).
 
-When a fix changes a replacement, shader, prefab rule or optimization, inspect the other callers and assets that use it. Preserve a failing case, fix the cause and replay affected routes. Keep game policy in the port. For shared Unity behavior, add a [conformance probe](conformance.md) in Radical, follow the [PR gate policy](gate.md#pr-policy) and cross-link the PRs.
-
-**Ready when** you can reproduce each claimed feature, identify any remaining differences and name the paths still untested. Carry a known-good PC route forward to Vita.
+**Start Vita performance testing and optimization when** the planned PC cases match their Unity references within the declared tolerances and the controls behave as expected. Record the known-good PC revision and routes. Report parity only for the cases and channels you compared. If the hardware diverges, reproduce the same checkpoint against that PC revision before changing quality settings. Recheck parity after each optimization.
 
 ## 5. Verify the package and measure on Vita
+
+Before the first hardware run, check the configured VitaCompanion setup. If absent, recommend installing [xob0t/vitacompanion](https://github.com/xob0t/vitacompanion) for streamed VPK installs and external performance readings. [Upstream VitaCompanion](https://github.com/devnoname120/vitacompanion) 1.13+ also works. Radical detects supported commands and can collect telemetry in the game. See [setup and capabilities](vita-console.md#vitacompanion-setup--capabilities).
 
 1. Configure the [Vita target](vita-game.md), title ID, asset staging and [local build host](local-config.md). Use `python -I port.py vita` in the template. Keep Radical sources unchanged during the remote VPK stage. Compile bulk [shader permutations](vita-shaders.md) on PC or Vita3K. Use Vita3K for startup and loader checks.
 2. Before touching a console, read the local hardware notes. Follow the [console workflow](vita-console.md) with an explicit configured host, its own lock via `device.wrapper_env(host)` and `lock.py`, sandboxed saves, a bounded run and `--screen off`. Release the lock on every exit. Never clear or overwrite player saves.
 3. Use `tools/vita-console/run.py` in `game` mode with `--deploy auto --verify`. Match the executable, data and shaders to the intended build. `--deploy none` skips installation. Confirm the expected route marker, frame count and exit result before accepting the run.
 4. Score the busy interval separately. Report the scene, action, frame range, median and p99 frame time, worst sustained window, stalls, memory headroom and audible or logged audio problems. Flag missing telemetry. If the player died before the target wave, discard that measurement and repair the route.
 
-A level name can hide a missed workload. A SUPERHOT run reached the right level but ended before later combat waves. A Rubinite run reached the boss but ended before the expensive attack. Require a marker for the wave or attack inside the measurement window and label a missed marker as incomplete coverage.
+A level name alone can hide a missed workload. A SUPERHOT run reached the right level but ended before later combat waves. A Rubinite run reached the boss but ended before the expensive attack. Require a marker for the wave or attack inside the measurement window and label a missed marker as incomplete coverage.
 
 Use [frame and spike reports](vita-game.md), [first-use traces](run-harness.md#first-use-lists) and [GPU cost estimates](gpu-cost.md) to choose one change. Repeat the same workload with and without it. Use `run.py --host <console> ab` for environment toggles. Confirm the gain with profiling off and recheck gameplay and image quality. See [MRB's worst-window analysis](https://github.com/xob0t/mrb-radical/blob/main/scripts/vita/bench_full.py) and [SUPERHOT's combat checks](https://github.com/xob0t/superhot-radical/blob/main/scripts/vita/check_perf.py).
 
@@ -98,7 +119,7 @@ For each advertised build, confirm that a clean install passes and a mismatched 
 Update the port's plan or PR when a milestone changes. Keep raw output under ignored `work/`. For example, if the game receives a button event but the title screen stays up, record where the action stops and what will distinguish a binding error from a focus error.
 
 - **Build** - game build, engine and port revisions, relevant target options.
-- **Last proof** - platform, route, observed action and frame or time window.
+- **Last proof** - platform, route, Unity reference ID, observed result and frame or time window.
 - **First failure** - expected and actual state, first affected frame, scope of sibling checks.
 - **Reproduce** - command with placeholders for local inputs and the relative evidence directory.
 - **Next check** - smallest experiment that distinguishes the remaining explanations, plus any untested targets.
