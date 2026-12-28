@@ -37,7 +37,7 @@ Include the gate table, route rationale, and any expected DIFFs in the PR. A red
 
 Open shared fixes against [xob0t/radical](https://github.com/xob0t/radical) on `main`. Keep game-specific changes in the port and cross-link related PRs. Give reviewers a way to reproduce the bug without owning the game.
 
-Reduce the first difference to a small test with synthetic inputs. A missed menu press, for example, might only need a simulated pad and a few input events. For a Unity behavior difference, add a [conformance probe](conformance.md#adding-a-probe) with a Unity-recorded golden. For a device-only issue, a small hardware probe with expected readings may be the clearest demonstration.
+Reduce the first difference to a small test with synthetic inputs. For a Unity behavior difference, add a [conformance probe](conformance.md#adding-a-probe) with a Unity-recorded golden. For a device-only issue, a small hardware probe with expected readings may be the clearest demonstration.
 
 Include the command to run the test, any prerequisites, and what failed before the fix and passed afterward. Report the [relevant gate results](#pr-policy) and any coverage gaps. The port's gameplay observations can help explain the impact.
 

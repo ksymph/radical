@@ -45,9 +45,11 @@ Use the linked port to prepare your game, then build and run Radical on [Windows
 
 ### Start a new port
 
-**[Use the Radical port template](https://github.com/xob0t/radical-port-template/generate)** to create a repository for your game. Follow the [setup instructions](https://github.com/xob0t/radical-port-template#first-checkout) to detect Mono or IL2CPP, generate a [game pack](docs/game-pack.md) and stage a browser install checker. The template includes commands to build and test on PC before targeting PS Vita.
+**[Create a port repository](https://github.com/xob0t/radical-port-template/generate)** and follow the [template setup guide](docs/port-template.md). The [port workflow](docs/port-workflow.md) covers PC gameplay, Unity comparisons and Vita profiling. See the [browser VPK builder guide](docs/web-builder.md) for packaging.
 
-The [port workflow](docs/port-workflow.md) offers practical advice on PC testing, Unity comparisons and Vita profiling. The [browser VPK builder guide](docs/web-builder.md) covers packaging the finished port from the player's own game files.
+If you use a coding agent, start it in the Radical checkout so it reads [AGENTS.md](AGENTS.md). Give it access to the port checkout and adapt this prompt to your goal.
+
+> My port is in `../my-port`. Help me get the game playable on PC. Compare it with Unity where possible and tell me what works, what differs and what to try next.
 
 Because Radical's core is plain C++17 with `dn2cpp`, it is also a solid base for targets beyond PS Vita (Nintendo Switch, ARM Linux / PortMaster, Android, WebAssembly).
 
