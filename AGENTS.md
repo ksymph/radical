@@ -4,7 +4,7 @@ Radical is an open Unity-compatible runtime for the PS Vita and PC. It loads a g
 
 ## Working on a game port
 
-Check the port for project-specific instructions and use the [port workflow](docs/port-workflow.md) as a guide. For a new port, see [template setup](docs/port-template.md). Keep game-specific work in the port checkout and run its commands there. Aim for PC parity with Unity before tuning Vita performance. Make engine fixes [testable without the game](docs/gate.md#engine-fixes-from-ports).
+When given a game directory, look for an existing port and read its instructions. For a new port, use the [template setup guide](docs/port-template.md). Follow the [port workflow](docs/port-workflow.md) as a guide. Keep game-specific work in the port checkout and run its commands there. Aim for PC parity with Unity before tuning Vita performance. Make engine fixes [testable without the game](docs/gate.md#engine-fixes-from-ports).
 
 ## On the user's PC
 

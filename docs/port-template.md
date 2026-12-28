@@ -4,8 +4,6 @@
 
 ## First checkout
 
-For agent-assisted work, start in the Radical checkout with access to the port. See [Start a new port](../README.md#start-a-new-port) for a sample prompt.
-
 Use Python 3.11 or newer. Check out Radical alongside the port or set `RADICAL_ROOT` to the engine checkout. Keep a clean game install outside both repositories. Set `GAME_ROOT` to that folder or pass `--game` to commands that need it.
 
 Run these commands from the **port checkout**. Replace the example name, build label and install path with your own.
