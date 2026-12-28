@@ -8,6 +8,7 @@
 
 #include "bindings/box_collider.h"
 #include "core/unity_math.h"
+#include "physics2d/physics2d.h"
 #include "physics3d/character_joint.h"
 #include "physics3d/rigidbody.h"
 #include "physics3d/world.h"
@@ -15,6 +16,7 @@
 #include "render/objects.h"
 #include "scripting/managed.h"
 #include "test_assert.h"
+#include "test_env.h"
 
 using namespace radical;
 using namespace radical::physics3d;
@@ -3139,6 +3141,208 @@ void in_place_review_regressions() {
     }
 }
 
+void hierarchy_pose_sync() {
+    shutdown();
+    auto* parent = player::create_game_object("Parent");
+    auto* go = player::create_game_object("Body");
+    auto* t = go->transform();
+    player::set_parent(t, parent->transform(), false);
+    parent->transform()->set_local_rotation({-.70710683f, 0, 0, .70710683f});
+    t->set_local_position({0, 0, 740});
+    component<BoxCollider>(go);
+    auto* rb = component<Rigidbody>(go);
+    sync_transforms();
+    expect_near(rb->query_pose().position.z, t->position().z, 1e-7,
+                "initial rigidbody position agrees with the rotated hierarchy");
+    t->set_local_position({0, 0, 750});
+    sync_transforms();
+    expect_near(rb->query_pose().position.z, t->position().z, 1e-7,
+                "moving a child preserves the hierarchy position during sync");
+    parent->transform()->set_local_position({0, 0, 1});
+    sync_transforms();
+    expect_near(rb->query_pose().position.z, t->position().z, 1e-7,
+                "moving the parent preserves the hierarchy position during sync");
+    player::destroy_immediate(parent);
+    shutdown();
+}
+
+void compound_collider_hierarchy_attachment_order() {
+    physics3d::shutdown();
+    settings().auto_sync_transforms = true;
+
+    // Create colliders in an order that conflicts with both transform hierarchy and collider type:
+    //   - child_second (BoxCollider) has the lowest Component::creation serial, but is children[1]
+    //   - child_first  (BoxCollider) has a higher creation serial, and is children[0]
+    //   - root_capsule (CapsuleCollider) has the highest creation serial and a type sorted after Box,
+    //     but sits on the root GameObject (visited first in Unity pre-order DFS).
+    constexpr int layer = 19;
+    auto* root = player::create_game_object("HierarchyRoot");
+    root->layer = layer;
+    auto* rb = component<Rigidbody>(root);
+    rb->dynamics.use_gravity = false;
+
+    auto* second_go = player::create_game_object("ChildSecond");
+    second_go->layer = layer;
+    auto* second_box = component<BoxCollider>(second_go);
+    second_box->size = {2.f, 2.f, 2.f};
+
+    auto* first_go = player::create_game_object("ChildFirst");
+    first_go->layer = layer;
+    auto* first_box = component<BoxCollider>(first_go);
+    first_box->size = {2.f, 2.f, 2.f};
+
+    auto* root_cap = component<CapsuleCollider>(root);
+    root_cap->shape.radius = 1.f;
+    root_cap->shape.height = 2.f;
+
+    // Attach in Unity hierarchy order: root -> [first_go, second_go].
+    player::set_parent(first_go->transform(), root->transform(), false);
+    player::set_parent(second_go->transform(), root->transform(), false);
+
+    auto collect_overlap_order = [&]() {
+        std::vector<uint32_t> order;
+        const auto* scene = query_scene();
+        if (scene) {
+            scene->overlap_all(
+                Box{{0.5f, 0.5f, 0.5f}},
+                {{0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 1.f}},
+                QueryMask{1u << layer, 1u << layer},
+                [](void* ctx, const Hit& h) {
+                    static_cast<std::vector<uint32_t>*>(ctx)->push_back(h.collider);
+                    return true;
+                },
+                &order);
+        }
+        return order;
+    };
+
+    // 1. Full sync_world path must attach shapes in pre-order DFS: root_cap, first_box, second_box.
+    sync_transforms();
+    auto order = collect_overlap_order();
+    expect(order.size() == 3 &&
+               order[0] == root_cap->creation &&
+               order[1] == first_box->creation &&
+               order[2] == second_box->creation,
+           "sync_world attaches compound colliders in Unity pre-order hierarchy order");
+
+    // 2. Incremental sync_body_subtree_shapes path must preserve the exact same hierarchy order
+    //    without triggering a spurious actor rebuild.
+    first_go->transform()->set_local_position({0.1f, 0.f, 0.f});
+    order = collect_overlap_order();
+    expect(order.size() == 3 &&
+               order[0] == root_cap->creation &&
+               order[1] == first_box->creation &&
+               order[2] == second_box->creation,
+           "incremental compound sync preserves Unity pre-order hierarchy order");
+
+    player::destroy_immediate(root);
+    physics3d::shutdown();
+}
+
+void async_fixed_update_reentry_transforms_and_2d_coupling() {
+    physics3d::shutdown();
+    const char* prev_workers_env = std::getenv("RADICAL_PHYSICS_WORKERS");
+    const std::string saved_workers = prev_workers_env ? prev_workers_env : "";
+    set_env("RADICAL_PHYSICS_WORKERS", "1");
+    settings().auto_sync_transforms = true;
+
+    constexpr int layer = 21;
+    const QueryMask mask{1u << layer, 1u << layer};
+
+    auto* dyn_go = player::create_game_object("AsyncDyn");
+    dyn_go->layer = layer;
+    dyn_go->transform()->set_position({0.f, 20.f, 0.f});
+    auto* dyn_rb = component<Rigidbody>(dyn_go);
+    dyn_rb->dynamics.use_gravity = true;
+    component<BoxCollider>(dyn_go);
+
+    auto* wall_go = player::create_game_object("AsyncStaticWall");
+    wall_go->layer = layer;
+    wall_go->transform()->set_position({10.f, 0.f, 0.f});
+    auto* wall_box = component<BoxCollider>(wall_go);
+
+    auto* kin_go = player::create_game_object("AsyncKin");
+    kin_go->layer = layer;
+    kin_go->transform()->set_position({-10.f, 0.f, 0.f});
+    auto* kin_rb = component<Rigidbody>(kin_go);
+    kin_rb->dynamics.kinematic = true;
+    auto* kin_box = component<BoxCollider>(kin_go);
+
+    sync_transforms();
+    expect(query_scene() && query_scene()->worker_count() >= 1,
+           "async fixed_update test created scene with background PhysX worker");
+    if (!query_scene() || query_scene()->worker_count() == 0) {
+        player::destroy_immediate(kin_go);
+        player::destroy_immediate(wall_go);
+        player::destroy_immediate(dyn_go);
+        physics3d::shutdown();
+        set_env("RADICAL_PHYSICS_WORKERS", saved_workers.c_str());
+        return;
+    }
+
+    // 1. Reentrant fixed_update_begin() while an async step is in flight must return false
+    //    without clearing the outstanding-step flag, so fixed_update_finish() still completes
+    //    the original simulation cleanly.
+    reset_sync_stats_for_test();
+    const float y_before = dyn_go->transform()->position().y;
+    expect(fixed_update_begin(dt, true), "async fixed_update_begin starts background step");
+    expect(!fixed_update_begin(dt, true), "second fixed_update_begin rejects reentry while step is in flight");
+    expect(!fixed_update_begin(dt, false), "non-overlap fixed_update_begin also rejects reentry while step is in flight");
+
+    // 2. Intervening Transform edits made while the async 3D step is in flight (e.g. by
+    //    overlapping Physics2D or callbacks) must NOT be cleared by fixed_update_finish().
+    wall_go->transform()->set_position({25.f, 0.f, 0.f});
+    kin_go->transform()->set_position({-25.f, 0.f, 0.f});
+    fixed_update_finish();
+
+    const float y_after = dyn_go->transform()->position().y;
+    expect(y_after < y_before, "fixed_update_finish completes original simulation after rejected reentry");
+    expect(sync_stats_for_test().overlapped_2d_steps == 1, "exactly one overlapped 2D/3D step recorded");
+
+    // Next query with auto_sync_transforms=true must observe both intervening Transform edits.
+    auto hit_wall_new = query_scene()->raycast({25.f, 3.f, 0.f}, {0.f, -1.f, 0.f}, 6.f, mask);
+    auto hit_wall_old = query_scene()->raycast({10.f, 3.f, 0.f}, {0.f, -1.f, 0.f}, 6.f, mask);
+    expect(hit_wall_new && hit_wall_new->collider == wall_box->creation,
+           "intervening static collider move preserved across fixed_update_finish");
+    expect(!hit_wall_old, "stale pre-edit static collider pose cleared after sync");
+
+    auto hit_kin_new = query_scene()->raycast({-25.f, 3.f, 0.f}, {0.f, -1.f, 0.f}, 6.f, mask);
+    auto hit_kin_old = query_scene()->raycast({-10.f, 3.f, 0.f}, {0.f, -1.f, 0.f}, 6.f, mask);
+    expect(hit_kin_new && hit_kin_new->collider == kin_box->creation,
+           "intervening kinematic body move preserved across fixed_update_finish");
+    expect(!hit_kin_old, "stale pre-edit kinematic body pose cleared after sync");
+
+    // 3. A static 3D collider parented under a 2D Rigidbody must disqualify 2D/3D overlap so
+    //    fixed_update_begin(dt, true) completes synchronously and does not start an async step.
+    auto* rb2d_go = player::create_game_object("ParentRB2D");
+    component<physics2d::Rigidbody2D>(rb2d_go);
+    player::set_parent(wall_go->transform(), rb2d_go->transform(), false);
+    reset_sync_stats_for_test();
+    const float y_before_coupled = dyn_go->transform()->position().y;
+    expect(!fixed_update_begin(dt, true),
+           "static 3D collider under Rigidbody2D disqualifies 2D/3D async overlap");
+    expect(sync_stats_for_test().overlapped_2d_steps == 0,
+           "no overlapped step counted when static 3D collider sits under Rigidbody2D");
+    expect(dyn_go->transform()->position().y < y_before_coupled,
+           "disqualified overlap step still completes synchronously");
+
+    // Detaching the static 3D collider from the Rigidbody2D restores async overlap eligibility.
+    player::set_parent(wall_go->transform(), nullptr, false);
+    player::destroy_immediate(rb2d_go);
+    reset_sync_stats_for_test();
+    expect(fixed_update_begin(dt, true),
+           "async overlap resumes once no 3D collider shares hierarchy with Rigidbody2D");
+    fixed_update_finish();
+    expect(sync_stats_for_test().overlapped_2d_steps == 1,
+           "overlapped step counted after removing Rigidbody2D coupling");
+
+    player::destroy_immediate(kin_go);
+    player::destroy_immediate(wall_go);
+    player::destroy_immediate(dyn_go);
+    physics3d::shutdown();
+    set_env("RADICAL_PHYSICS_WORKERS", saved_workers.c_str());
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3151,6 +3355,7 @@ int main(int argc, char** argv) {
         return summary("physics3d_rigidbody_benchmark");
     }
     nested_layer_changes();
+    hierarchy_pose_sync();
     membership_churn(false);
     query_during_membership_change();
     queued_fixed_inputs();
@@ -3213,6 +3418,8 @@ int main(int argc, char** argv) {
     point_velocity_and_simple_move();
     in_place_animated_child_colliders_and_convex_hulls();
     in_place_review_regressions();
+    compound_collider_hierarchy_attachment_order();
+    async_fixed_update_reentry_transforms_and_2d_coupling();
 
     // Verify per-item SubtreeCache skipping, dirty_shape_mask partial updates, ancestor uniform &
     // non-uniform scale invalidation, nested Rigidbody guard, and 2-step write_back suppression
