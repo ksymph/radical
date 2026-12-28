@@ -47,7 +47,7 @@ def exercise(page, url, game, output):
         return window.savedVpk;
     }""")
     errors = []
-    page.on("pageerror", errors.append)
+    page.on("pageerror", lambda error: errors.append(error))
     page.goto(url, wait_until="domcontentloaded")
     deadline = time.monotonic() + 30
     while page.locator("#heading").text_content() != "Build your VPK":
