@@ -44,6 +44,7 @@ bool g_precompiled_is_pack = false;
 bool g_precompiled_loaded = false;
 uint64_t g_precompiled_gen = 0;
 std::vector<CachePackEntry> g_pack_index;
+LaunchAliases g_launch_aliases;
 std::vector<uint8_t> g_pack_bytes;
 bool g_pack_streaming = false;
 uint64_t g_pack_file_size = 0;
@@ -58,12 +59,12 @@ void make_dirs(const std::string& path) {
     sceIoMkdir(path.c_str(), 0777);
 }
 
-bool read_file(const std::string& path, std::vector<uint8_t>& out) {
+bool read_file(const std::string& path, std::vector<uint8_t>& out, SceOff limit = 16 << 20) {
     SceUID fd = serialize::vita_open(path.c_str(), SCE_O_RDONLY, 0, false);
     if (fd < 0) return false;
     SceOff size = sceIoLseek(fd, 0, SCE_SEEK_END);
     sceIoLseek(fd, 0, SCE_SEEK_SET);
-    bool ok = size > 0 && size < (16 << 20);
+    bool ok = size > 0 && size < limit;
     if (ok) {
         out.resize(size_t(size));
         ok = sceIoRead(fd, out.data(), SceSize(size)) == int(size);
@@ -211,7 +212,7 @@ void ensure_precompiled_pack_loaded(const std::string& path, uint64_t gen) {
     if (fd >= 0) sceIoClose(fd);
 }
 
-bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string& label_out) {
+bool read_precompiled_entry(uint64_t& key, std::vector<uint8_t>& out, std::string& label_out) {
     constexpr uint32_t kMaxEntryBytes = 16u << 20;
     std::string path;
     bool is_pack = false;
@@ -235,6 +236,7 @@ bool read_precompiled_entry(uint64_t key, std::vector<uint8_t>& out, std::string
     {
         std::lock_guard<platform::Mutex> lock(g_mutex);
         if (!g_precompiled_is_pack || g_precompiled_gen != gen) return false;
+        key = launch_key(g_launch_aliases, key);
         const CachePackEntry* e = find_in_cache_pack(g_pack_index, key);
         if (!e) return false;
         if (!g_pack_streaming) {
@@ -355,6 +357,7 @@ void set_precompiled_cache_dir(const std::string& dir) {
         g_pack_streaming = false;
         g_pack_file_size = 0;
         g_pack_index.clear();
+        g_launch_aliases.clear();
         std::vector<uint8_t>().swap(g_pack_bytes);
     }
     if (old_fd >= 0) {
@@ -404,7 +407,7 @@ bool has_precompiled_entry(Stage stage, const std::string& source, const std::ve
     if (need_load) ensure_precompiled_pack_loaded(path, gen);
     std::lock_guard<platform::Mutex> lock(g_mutex);
     if (!g_precompiled_is_pack || g_precompiled_gen != gen) return false;
-    const CachePackEntry* e = find_in_cache_pack(g_pack_index, key);
+    const CachePackEntry* e = find_in_cache_pack(g_pack_index, launch_key(g_launch_aliases, key));
     const uint64_t limit = g_pack_streaming ? g_pack_file_size : uint64_t(g_pack_bytes.size());
     return e && uint64_t(e->offset) + e->size <= limit;
 }
@@ -555,13 +558,15 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
                      const std::function<bool(unsigned, unsigned)>& progress, std::string& why) {
     const double start = platform::now();
     std::vector<CgCompileJob> jobs;
+    LaunchAliases aliases;
     {
         std::vector<uint8_t> raw;
-        if (!read_file(jobs_path, raw) || !decode_cg_jobs(raw.data(), raw.size(), jobs, why) || jobs.empty())
+        if (!read_file(jobs_path, raw, kLaunchFileLimit) ||
+            !decode_cg_jobs(raw.data(), raw.size(), jobs, why, &aliases) || jobs.empty())
             return why = "Cannot read the shader list. Reinstall the game. " + why, false;
     }
     for (const auto& j : jobs)
-        if (j.key != cache_key(j.stage, j.source, j.defines))
+        if (j.key != cache_key(j.stage, j.text(), j.defines))
             return why = "Shader list does not match this build. Reinstall the game.", false;
 
     std::vector<uint64_t> keys;
@@ -573,7 +578,7 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
     const std::string identity = compiler_identity();
     std::vector<uint8_t> pack;
     std::string reason;
-    if (read_file(pack_path, pack) && valid_launch_pack(jobs, pack, identity, reason)) {
+    if (read_file(pack_path, pack, kLaunchFileLimit) && valid_launch_pack(jobs, pack, identity, reason)) {
         RLOG("shacccg", "first launch: verified %u shaders in %.2f s", unsigned(jobs.size()), platform::now() - start);
     } else {
         if (!reason.empty()) RLOG("shacccg", "rebuilding shader pack: %s", reason.c_str());
@@ -587,7 +592,7 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
         // Reuse intact members of an outdated pack, then the last checkpoint. A power
         // loss between remove and rename can leave only the temporary file.
         restore_launch_groups(jobs, groups, pack, identity);
-        if (read_file(checkpoint, pack) || read_file(checkpoint + ".tmp", pack))
+        if (read_file(checkpoint, pack, kLaunchFileLimit) || read_file(checkpoint + ".tmp", pack, kLaunchFileLimit))
             restore_launch_groups(jobs, groups, pack, identity);
         pack.clear();
         make_dirs(g_cache_dir);
@@ -630,7 +635,7 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
                     CompileResult result;
                     const double t = platform::now();
                     if (!compiler_available(&result.log) ||
-                        !run_compiler(j.stage, j.source, j.defines, kCompileFastmath, kCompileFastprecision, result)) {
+                        !run_compiler(j.stage, j.text(), j.defines, kCompileFastmath, kCompileFastprecision, result)) {
                         if (!stopped.exchange(true)) why = "Could not prepare " + j.label + ". " + result.log;
                         return;
                     }
@@ -717,6 +722,7 @@ bool prepare_shaders(const std::string& jobs_path, const std::string& pack_path,
     set_precompiled_cache_dir(pack_path);
     std::lock_guard<platform::Mutex> lock(g_mutex);
     if (!parse_cache_pack_index(pack.data(), pack.size(), pack.size(), g_pack_index, why)) return false;
+    g_launch_aliases = std::move(aliases);
     g_pack_bytes = std::move(pack);
     g_precompiled_loaded = true;
     return true;

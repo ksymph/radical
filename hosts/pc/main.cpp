@@ -4,7 +4,7 @@
 //           [--schemas <dir>] [--probe <names>]
 //           [--game-assembly <dll> [--il2cpp-data <dir>]] [--plugins <dir>]
 //           [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]] [--cg-programs <manifest>]
-//           [--texture-subst <manifest>|none] [--export-cg-jobs <dir>] [--shader-sources-digest]
+//           [--texture-subst <manifest>|none] [--export-cg-jobs <dir> | --export-launch-jobs <dir>] [--shader-sources-digest]
 //           [-- ...]
 #include <windows.h>
 #include <bcrypt.h>

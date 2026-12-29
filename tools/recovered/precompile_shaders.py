@@ -42,6 +42,7 @@ _lc_spec.loader.exec_module(local_config)
 
 RCGJ_MAGIC = b"RCGJ"
 RCGJ_VERSION = 1
+LAUNCH_FILE_LIMIT = 32 << 20  # exclusive, matches gxm::kLaunchFileLimit
 RGXC_MAGIC = b"RGXC"
 RGXC_SCHEMA = 2
 RGXP_MAGIC = b"RGXP"
@@ -162,27 +163,40 @@ def _fnv1a(data):
 
 
 def parse_cg_jobs(blob):
-    """Decodes an RCGJ v1 binary bundle into a list of job dicts."""
+    """Decode independent v1 jobs or one job per compilation group in a v2 launch bundle."""
     if len(blob) < 12 or blob[:4] != RCGJ_MAGIC:
         raise PrecompileError("invalid RCGJ magic")
     ver, count = struct.unpack_from("<II", blob, 4)
-    if ver != RCGJ_VERSION:
+    if ver not in (RCGJ_VERSION, 2):
         raise PrecompileError(f"unsupported RCGJ version {ver}")
     pos = 12
     jobs = []
 
-    def read_str():
+    def read_u32():
         nonlocal pos
         if pos + 4 > len(blob):
-            raise PrecompileError("truncated RCGJ string length")
-        n = struct.unpack_from("<I", blob, pos)[0]
+            raise PrecompileError("truncated RCGJ field")
+        value, = struct.unpack_from("<I", blob, pos)
         pos += 4
-        if pos + n > len(blob):
+        return value
+
+    def read_str(limit=1 << 20):
+        nonlocal pos
+        n = read_u32()
+        if n > limit or pos + n > len(blob):
             raise PrecompileError("truncated RCGJ string body")
         s = blob[pos:pos + n]
         pos += n
         return s
 
+    if count > 65536:
+        raise PrecompileError("too many RCGJ jobs")
+    aliases = set()
+    if ver == 2:
+        nsrc = read_u32()
+        if nsrc > count:
+            raise PrecompileError("too many RCGJ sources")
+        sources = [read_str() for _ in range(nsrc)]
     for _ in range(count):
         if pos + 9 > len(blob):
             raise PrecompileError("truncated RCGJ job header")
@@ -192,13 +206,31 @@ def parse_cg_jobs(blob):
         if stage not in (0, 1):
             raise PrecompileError(f"invalid RCGJ stage {stage}")
         label = read_str()
-        source = read_str()
-        if pos + 4 > len(blob):
-            raise PrecompileError("truncated RCGJ define count")
-        ndefs = struct.unpack_from("<I", blob, pos)[0]
-        pos += 4
-        defines = [read_str() for _ in range(ndefs)]
-        jobs.append({"key": key, "stage": stage, "label": label, "source": source, "defines": defines})
+        if ver == 2:
+            index = read_u32()
+            if index >= len(sources):
+                raise PrecompileError("invalid RCGJ source index")
+            source = sources[index]
+        else:
+            source = read_str()
+        ndefs = read_u32()
+        if ndefs > 1024:
+            raise PrecompileError("too many RCGJ defines")
+        defines = [read_str(4096) for _ in range(ndefs)]
+        job = {"key": key, "stage": stage, "label": label, "source": source, "defines": defines}
+        if ver == 2:
+            n = read_u32()
+            if n + count + len(aliases) > 65536 or pos + n * 8 > len(blob):
+                raise PrecompileError("invalid RCGJ alias count")
+            job["aliases"] = struct.unpack_from(f"<{n}Q", blob, pos)
+            pos += n * 8
+            before = len(aliases)
+            aliases.update(job["aliases"])
+            if len(aliases) != before + n:
+                raise PrecompileError("duplicate RCGJ alias")
+        jobs.append(job)
+    if any(job["key"] in aliases for job in jobs):
+        raise PrecompileError("RCGJ alias shadows a job")
     if pos != len(blob):
         raise PrecompileError("trailing bytes in RCGJ bundle")
     return jobs
@@ -375,7 +407,7 @@ def default_schemas_dir():
     return None
 
 
-def export_jobs(radical_exe, game_dir, schemas_dir, out_dir, cg_programs=None, check_freshness=True):
+def export_jobs(radical_exe, game_dir, schemas_dir, out_dir, cg_programs=None, check_freshness=True, *, launch=False):
     """Runs radical.exe --export-cg-jobs to enumerate every Vita Cg compile job for the game."""
     if check_freshness:
         check_radical_exe_fresh(radical_exe)
@@ -390,7 +422,7 @@ def export_jobs(radical_exe, game_dir, schemas_dir, out_dir, cg_programs=None, c
         "--schemas", str(schemas_dir),
         "--work", str(work_dir),
         "--frames", "1",
-        "--export-cg-jobs", str(out_dir),
+        "--export-launch-jobs" if launch else "--export-cg-jobs", str(out_dir),
     ]
     if cg_programs:
         cmd += ["--cg-programs", str(cg_programs)]
@@ -417,11 +449,16 @@ def first_launch_jobs(game_dir, schemas_dir=None, cg_programs=None, radical_exe=
     if not schemas or not schemas.is_dir():
         raise PrecompileError("type-tree schemas folder not found (pass --schemas)")
     with tempfile.TemporaryDirectory(prefix="radical-launch-jobs-") as tmp:
-        path, _ = export_jobs(exe, game_dir, schemas, tmp, cg_programs=cg_programs)
+        path, _ = export_jobs(exe, game_dir, schemas, tmp, cg_programs=cg_programs, launch=True)
+        size = path.stat().st_size
+        if size >= LAUNCH_FILE_LIMIT:
+            raise PrecompileError(f"first-launch shader list is {size} bytes, must be below {LAUNCH_FILE_LIMIT}")
         blob = path.read_bytes()
     jobs = parse_cg_jobs(blob)
-    if not jobs or len({j["key"] for j in jobs}) != len(jobs) or len(blob) >= 16 << 20:
-        raise PrecompileError("empty, duplicate or oversized first-launch shader list")
+    if not jobs:
+        raise PrecompileError("empty first-launch shader list")
+    if len({j["key"] for j in jobs}) != len(jobs):
+        raise PrecompileError("duplicate first-launch shader key")
     return blob, len(jobs)
 
 
