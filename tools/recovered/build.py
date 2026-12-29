@@ -2628,8 +2628,9 @@ def stage_vpk(p, a):
     inside_work(fail_out)
     try:
         vita_host = vita.build_host(a.vita_host)  # --vita-host, else the local config (docs/local-config.md)
+        app_ver = vita.app_version(vita.port_version(p.pack.dir))
         used = vita.build(p.package, p.dn2cpp, inside_work(p.vpk),
-                          host=vita_host, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb, opt=a.vita_opt,
+                          host=vita_host, app_ver=app_ver, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb, opt=a.vita_opt,
                           gc_time_slice_ms=gc, fail_out=fail_out, backend=p.backend,
                           test_controls=bool(getattr(a, "vita_test_controls", False)),
                           lto=vita_lto,
@@ -2673,7 +2674,7 @@ def stage_vpk(p, a):
         if p.vpk.exists():
             shutil.rmtree(inside_work(p.vpk))
         sys.exit(f"vpk: package title_id {cur_tid!r} does not match pack {p.pack.vita.title_id!r}")
-    vita_build = {"host": vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
+    vita_build = {"host": vita_host, "app_ver": app_ver, "heap_mb": used["heap_mb"], "opt": used["opt"],
                   "gc_time_slice_ms": used["gc_time_slice_ms"], "test_controls": bool(used.get("test_controls")),
                   "lto": bool(used.get("lto", vita_lto)),
                   "physics3d": bool(used.get("physics3d", vita_physics3d)),

@@ -2,6 +2,12 @@
 
 Start a port with the [GitHub template](https://github.com/xob0t/radical-port-template). The `web_site` API (version 1) stages the UI, browser modules and Python inventory. The `web_builder` API (version 6) still serves existing base exporters. Port scripts can adopt site staging without changing their game pack format or offline packaging.
 
+## Vita app version
+
+When generating `param.sfo`, use `version = export_base.port_version(port_root)` or an explicit release tag. Pass `app_ver=export_base.app_version(version)` to `make_param_sfo` and use the same version string for `version.txt`. This follows the [native version rules](vita-game.md#app-version). A builder that copies a prepared `param.sfo` preserves its existing metadata.
+
+In CI, fetch the port checkout with `fetch-depth: 0` so a build between releases can find its tag. Rebuild the site when publishing a release, even when the tagged commit was already deployed.
+
 ## Try the install checker
 
 Run from Radical with a [game pack](game-pack.md) in the port's `recovered/` folder.

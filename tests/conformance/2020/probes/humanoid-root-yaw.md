@@ -1,0 +1,1 @@
+A Humanoid takes a forward step, changing from a forward lean to a turn with sideways roll. Checks the translation and rotation that the Animator extracts from RootT and RootQ with only vertical position baked into the pose.

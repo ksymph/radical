@@ -508,6 +508,47 @@ void test_human_layers() {
     for (auto* c : {base, flipped, empty, delta}) delete c;
 }
 
+void test_extracted_root_yaw() {
+    // The body pitches at the start, then yaws and rolls. A forward step
+    // must stay in the ground plane even though the starting pose leans.
+    anim::ClipData clip;
+    clip.extracted_root_curves = true;
+    clip.bake_rotation = clip.bake_xz = false;
+    clip.dense_count = 5;
+    clip.dense_frames = 2;
+    clip.dense_rate = 1;
+    clip.dense = {0, .6f, 0, 0, .8f,  1, .36f, .48f, .48f, .64f};
+    for (int i = 0; i < 5; ++i) clip.motion_curves[i+2] = i;
+    anim::Contribution c{};
+    c.data = &clip;
+    c.nt = c.length = 1;
+    Vector3 dp{};
+    Quaternion dq{0,0,0,1};
+    anim::human_motion(c, 1, 1, dp, dq);
+    expect(near(dp.x, 0) && near(dp.y, 0) && near(dp.z, 1) &&
+           near(dq.x, 0) && near(dq.y, .6f) && near(dq.z, 0) && near(dq.w, .8f),
+           "extracted RootQ keeps the root upright and forward displacement planar");
+    c.loop = true;
+    c.prev_nt = 1;
+    c.nt = 0;
+    dp = {};
+    dq = {0,0,0,1};
+    anim::human_motion(c, 1, 1, dp, dq);
+    expect(near(dp.y, 0) &&
+           near(dq.x, 0) && near(dq.y, -.6f) && near(dq.z, 0) && near(dq.w, .8f),
+           "reverse loop uses the same extracted yaw at the seam");
+    c.loop = false;
+    c.prev_nt = 0;
+    c.nt = 1;
+    clip.extracted_root_curves = false;
+    dp = {};
+    dq = {0,0,0,1};
+    anim::human_motion(c, 1, 1, dp, dq);
+    expect(near(dp.y, .96f) && near(dp.z, .28f) &&
+           near(dq.x, -.096f) && near(dq.y, .672f) && near(dq.z, .096f) && near(dq.w, .728f),
+           "explicit MotionQ retains three-axis rotation and displacement");
+}
+
 void test_humanoid_model_space() {
     Avatar avatar;
     auto& d = avatar.data;
@@ -1395,6 +1436,7 @@ int main() {
     test_ik_signatures();
     test_human_layers();
     test_humanoid();
+    test_extracted_root_yaw();
     test_humanoid_model_space();
     test_humanoid_ortho_culling();
 

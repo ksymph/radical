@@ -194,6 +194,9 @@ class WebBuilderEngineTests(unittest.TestCase):
         self.assertEqual(entries['STITLE'], (0x0204, 15, 52, 'Synthetic Game'))
         self.assertEqual(entries['TITLE_ID'], (0x0204, 10, 12, 'TEST00001'))
         self.assertEqual(entries['APP_VER'], (0x0204, 6, 8, '01.00'))
+        tagged = export_base.make_param_sfo('Synthetic Game', 'TEST00001',
+                                            app_ver=export_base.app_version('v1.7.2-3-gcafe'))
+        self.assertEqual(decode_sfo(tagged)['APP_VER'], (0x0204, 6, 8, '01.72'))
         self.assertEqual(entries['CATEGORY'], (0x0204, 3, 4, 'gd'))
         self.assertEqual(entries['ATTRIBUTE'], (0x0404, 4, 4, 0x8000))
         self.assertEqual(entries['ATTRIBUTE2'], (0x0404, 4, 4, 12))

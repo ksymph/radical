@@ -468,6 +468,10 @@ void human_motion(const Contribution& c, float weight, float scale, Vector3& del
     };
     auto position = [&](float t) { return Vector3{sample(0,t), sample(1,t), sample(2,t)}; };
     auto orientation = [&](float t) {
+        // RootQ describes the humanoid body. Only its twist around local up drives
+        // the root, including the frame used to rotate the translation delta.
+        // Explicit MotionQ already describes root motion in all three axes.
+        if (d.extracted_root_curves) return normalized({0, sample(4,t), 0, sample(6,t)});
         return normalized({sample(3,t), sample(4,t), sample(5,t), sample(6,t)});
     };
     float a = c.prev_nt + c.cycle_offset, b = c.nt + c.cycle_offset;

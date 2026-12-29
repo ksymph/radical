@@ -423,6 +423,27 @@ def sha256(path):
     return h.hexdigest()
 
 
+def port_version(directory):
+    """Describe the port checkout containing the game pack, even when run from Radical."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(directory), "describe", "--tags", "--match", "v[0-9]*", "--always", "--dirty"],
+            capture_output=True, encoding="utf-8", errors="replace", check=False,
+        )
+    except OSError:
+        return "dev"
+    return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else "dev"
+
+
+def app_version(version):
+    """Katana ZERO convention for the Vita's five-character APP_VER, including git describe builds."""
+    tag = re.fullmatch(r"v([0-9])\.([0-9])(?:\.([0-9]))?(?:-[0-9]+-g[0-9a-f]+)?(?:-dirty)?", version)
+    if not tag:
+        return "01.00"
+    major, minor, patch = tag.groups("0")
+    return f"0{major}.{minor}{patch}"
+
+
 def settings(heap_mb=None, opt=None, gc_time_slice_ms=None, test_controls=False, lto=None,
              physics3d=None, navmesh=None):
     """The build's effective settings, with the defaults filled in. test_controls: the host honours run.txt's TEST-ONLY
@@ -1098,7 +1119,7 @@ def _clear_fail_logs(raw_fail_dir, out, package):
 
 def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extra=(), gc_time_slice_ms=None,
           fail_out=None, backend="dn2cpp", test_controls=False, verified_shader_cache_sha256=None, lto=None,
-          physics3d=None, navmesh=None):
+          physics3d=None, navmesh=None, app_ver="01.00"):
     """Builds the package into <out>/radical_vita_game.vpk with the dn2cpp checkout `dn2cpp`. Returns what it was built
     from: radical_sources, dn2cpp and dn2cpp_source (dn2cpp_fingerprint and what it was made of), backend, package
     (content digest), package_record (provenance.json SHA-256), title_id, heap_mb, opt, lto, physics3d, navmesh and
@@ -1116,7 +1137,11 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
     else:
         raw_fail_dir = out.parent / f"{out.name}-failed"
     eff = settings(heap_mb, opt, gc_time_slice_ms, test_controls, lto=lto, physics3d=physics3d, navmesh=navmesh)
+    if not re.fullmatch(r"[0-9]{2}\.[0-9]{2}", app_ver):
+        raise Failed(f"invalid Vita APP_VER {app_ver!r}")
     for d in extra:
+        if re.match(r"-DRADICAL_VITA_APP_VER[:=]", d):
+            raise Failed("APP_VER comes from the port release tag")
         if not CMAKE_DEF.fullmatch(d):
             raise Failed(f"CMake option {d!r}: -DNAME=value only")
         if re.match(r"-DRADICAL_GC_(INCREMENTAL|TIME_SLICE_MS)[:=]", d):
@@ -1196,6 +1221,7 @@ def build(package, dn2cpp, out, host=None, jobs=12, heap_mb=None, opt=None, extr
                     "-DRADICAL_AOT_BACKEND=dn2cpp", f"-DDN2CPP_ROOT=/w/{Path(dn_remote).name}",
                     f"-DRADICAL_VITA_HEAP_MB={eff['heap_mb']}", f"-DRADICAL_DN2CPP_OPT={eff['opt']}",
                     # Always given, so a build folder's cache can't carry one build's setting into the next.
+                    f"-DRADICAL_VITA_APP_VER={app_ver}",
                     f"-DRADICAL_VITA_LTO={'ON' if eff['lto'] else 'OFF'}",
                     f"-DRADICAL_VITA_TEST_CONTROLS={'ON' if eff['test_controls'] else 'OFF'}",
                     f"-DRADICAL_PHYSICS3D={'ON' if eff['physics3d'] else 'OFF'}",
@@ -1460,7 +1486,7 @@ def main():
     try:
         build(a.package, a.dn2cpp, a.out, a.host, a.jobs, a.heap_mb, a.opt, a.cmake, a.gc_time_slice_ms,
               backend=a.backend, test_controls=a.test_controls, lto=a.lto,
-              physics3d=a.physics3d, navmesh=a.navmesh)
+              physics3d=a.physics3d, navmesh=a.navmesh, app_ver=app_version(port_version(a.package)))
     except Failed as e:
         sys.exit(str(e))
 
