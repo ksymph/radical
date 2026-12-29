@@ -344,12 +344,13 @@ class BatchTest(unittest.TestCase):
                 patch.object(gate, "git", return_value="newer"):
             path = Path(tmp) / "work/gate-batch/state.json"
             path.parent.mkdir(parents=True)
-            batch.save(path, {"verified": "old", "blocked": "changed", "edges": {"a/r": "changed"}})
+            batch.save(path, {"verified": "old", "blocked": "changed", "edges": {"a/r": "changed"},
+                              "ports": {"a": "pinned"}})
             with gate.FileLock(path.parent / "batch.lock", "integration batch"):
                 self.assertEqual(batch.main(["--status"]), 1)
                 self.assertEqual(batch.main([]), 2)
             self.assertEqual(batch.main(["--accept", "changed"]), 0)
-            self.assertEqual(json.loads(path.read_text())["verified"], "changed")
+            self.assertEqual(json.loads(path.read_text()), {"verified": "changed", "ports": {"a": "pinned"}})
 
     def test_checkpoint_stays_blocked_until_review_or_fix(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(gate, "main_checkout", return_value=Path(tmp)), \

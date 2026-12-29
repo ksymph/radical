@@ -146,7 +146,7 @@ def main(argv=None):
         if a.accept:
             if not state.get("edges") or state.get("blocked") != a.accept:
                 raise SystemExit("expected the exact blocked SHA of a confirmed difference")
-            save(path, {"verified": a.accept})
+            save(path, {"verified": a.accept, "ports": state.get("ports", {})})
             print(f"Accepted {a.accept}")
             return 0
         if state.get("blocked") and not a.retry:
