@@ -715,16 +715,16 @@ int main() {
                "populated image stays unindexed until first il2cpp_class_from_name call");
         expect(il2cpp_class_from_name(&img, "UnityEngine", "Camera") == &k_cam,
                "il2cpp_class_from_name finds static class with namespace");
-        expect(img.class_index_ready.load() && img.class_index.size() >= img.classes.size() * 2,
-               "il2cpp_class_from_name builds <=50%-load power-of-two index on first query");
+        expect(img.class_index_ready.load() && img.class_index.size() >= (img.classes.size() - 1) * 2,
+               "il2cpp_class_from_name builds <=50%-load power-of-two index over top-level classes");
         expect(il2cpp_class_from_name(&img, "", "PlayerCore") == &k_root &&
                    il2cpp_class_from_name(&img, nullptr, "PlayerCore") == &k_root &&
                    il2cpp_class_from_name(&img, "", "NullNsType") == &k_nullns &&
                    il2cpp_class_from_name(&img, nullptr, "NullNsType") == &k_nullns,
                "il2cpp_class_from_name treats null and empty namespace identically");
-        expect(il2cpp_class_from_name(&img, "", "NestedState") == &k_nested &&
-                   il2cpp_class_from_name(&img, nullptr, "NestedState") == &k_nested,
-               "il2cpp_class_from_name matches nested types identically to linear scan");
+        expect(il2cpp_class_from_name(&img, "", "NestedState") == nullptr &&
+                   il2cpp_class_from_name(&img, nullptr, "NestedState") == nullptr,
+               "il2cpp_class_from_name excludes nested types (matching Unity IL2CPP)");
         expect(il2cpp_class_from_name(&img, "Game", "Dup") == &k_dup1,
                "il2cpp_class_from_name preserves first-match semantics on duplicate (ns, name)");
         expect(il2cpp_class_from_name(&img, "A.B", "C") == &k_ab_c &&
@@ -1043,6 +1043,141 @@ int main() {
         early_worker.join();
         expect(worker_saw.load(std::memory_order_acquire) == 0xC0FFEE42u,
                "early worker spawned before bind_all observes published backing state via relaxed slot + acquire fence");
+    }
+
+    // 11. il2cpp_class_from_name() / ensure_class_index() top-level-only filtering:
+    //     nested classes (both with declaring_type set and with declaring_type == nullptr / pruned outer
+    //     carrying ECMA-335 Nested* il_flags 0x02..0x07), closed generic instantiations (0x15), and
+    //     array/pointer descriptors must never shadow top-level classes or inflate class_index capacity,
+    //     while dynamic built-ins (desc == nullptr) stay indexed and il2cpp_image_get_class() keeps all.
+    {
+        RadicalTypeDesc td_class{nullptr, "Target", nullptr, 0x12u, 0u, false};
+        RadicalTypeDesc td_nested_class{nullptr, "Outer/Target", nullptr, 0x12u, 0u, false};
+        RadicalTypeDesc td_pruned_nested{nullptr, "Pruned/Target", nullptr, 0x12u, 0u, false};
+        RadicalTypeDesc td_only_nested{nullptr, "Pruned/OnlyNested", nullptr, 0x12u, 0u, false};
+        RadicalTypeDesc td_generic_closed{nullptr, "Ns.Box`1_Int32", nullptr, 0x15u, 0u, false};
+        RadicalTypeDesc td_generic_open{nullptr, "Ns.Box`1", nullptr, 0x12u, 0u, false};
+        RadicalTypeDesc td_array{nullptr, "Target[]", &td_class, 0x1du, 1u, false};
+
+        RadicalClassDesc cd_outer{};
+        cd_outer.namespaze = "";
+        cd_outer.name = "Outer";
+        cd_outer.full_name = "Outer";
+        cd_outer.byval_type = &td_class;
+        cd_outer.il_flags = 0x01u;  // Public
+
+        RadicalClassDesc cd_nested_shadow{};
+        cd_nested_shadow.namespaze = "";
+        cd_nested_shadow.name = "Target";
+        cd_nested_shadow.full_name = "Outer/Target";
+        cd_nested_shadow.byval_type = &td_nested_class;
+        cd_nested_shadow.il_flags = 0x02u;  // NestedPublic
+
+        RadicalClassDesc cd_pruned_nested{};
+        cd_pruned_nested.namespaze = "";
+        cd_pruned_nested.name = "Target";
+        cd_pruned_nested.full_name = "Pruned/Target";
+        cd_pruned_nested.byval_type = &td_pruned_nested;
+        cd_pruned_nested.il_flags = 0x03u;  // NestedPrivate (enclosing type pruned -> declaring_type == nullptr)
+
+        RadicalClassDesc cd_only_nested{};
+        cd_only_nested.namespaze = "";
+        cd_only_nested.name = "OnlyNested";
+        cd_only_nested.full_name = "Pruned/OnlyNested";
+        cd_only_nested.byval_type = &td_only_nested;
+        cd_only_nested.il_flags = 0x07u;  // NestedFamORAssem
+
+        RadicalClassDesc cd_top_target{};
+        cd_top_target.namespaze = "";
+        cd_top_target.name = "Target";
+        cd_top_target.full_name = "Target";
+        cd_top_target.byval_type = &td_class;
+        cd_top_target.il_flags = 0x01u;  // Public
+
+        RadicalClassDesc cd_box_closed{};
+        cd_box_closed.namespaze = "Ns";
+        cd_box_closed.name = "Box`1";
+        cd_box_closed.full_name = "Ns.Box`1_Int32";
+        cd_box_closed.byval_type = &td_generic_closed;
+        cd_box_closed.il_flags = 0x01u;
+
+        RadicalClassDesc cd_box_open{};
+        cd_box_open.namespaze = "Ns";
+        cd_box_open.name = "Box`1";
+        cd_box_open.full_name = "Ns.Box`1";
+        cd_box_open.byval_type = &td_generic_open;
+        cd_box_open.il_flags = 0x01u;
+        cd_box_open.is_generic = true;
+
+        RadicalClassDesc cd_arr_shadow{};
+        cd_arr_shadow.namespaze = "";
+        cd_arr_shadow.name = "Target";
+        cd_arr_shadow.full_name = "Target[]";
+        cd_arr_shadow.byval_type = &td_array;
+        cd_arr_shadow.il_flags = 0x01u;
+
+        Il2CppClass k_outer{}, k_nested{}, k_pruned{}, k_only_nested{}, k_top{};
+        Il2CppClass k_box_closed{}, k_box_open{}, k_arr{}, k_builtin{};
+        DynamicClassData dyn_builtin{};
+        dyn_builtin.ns = "System";
+        dyn_builtin.name = "Byte";
+        dyn_builtin.full_name = "System.Byte";
+        dyn_builtin.type_desc.type_enum = 0x05u;
+
+        k_outer.desc = &cd_outer;
+        k_nested.desc = &cd_nested_shadow;
+        k_nested.declaring_type = &k_outer;
+        k_pruned.desc = &cd_pruned_nested;
+        k_pruned.declaring_type = nullptr;  // pruned enclosing type
+        k_only_nested.desc = &cd_only_nested;
+        k_only_nested.declaring_type = nullptr;
+        k_top.desc = &cd_top_target;
+        k_box_closed.desc = &cd_box_closed;
+        k_box_open.desc = &cd_box_open;
+        k_arr.desc = &cd_arr_shadow;
+        k_arr.element_class = &k_top;
+        k_builtin.dyn = &dyn_builtin;
+
+        // Place all shadowing candidates BEFORE the real top-level definitions.
+        Il2CppImage img{};
+        img.classes = {&k_outer, &k_nested, &k_pruned, &k_only_nested, &k_arr,
+                       &k_box_closed, &k_top, &k_box_open, &k_builtin};
+
+        expect(il2cpp_class_from_name(&img, "", "Target") == &k_top,
+               "nested/pruned-nested/array entries before top-level Target cannot shadow it");
+        expect(il2cpp_class_from_name(&img, "", "OnlyNested") == nullptr,
+               "pruned nested-only class is excluded from il2cpp_class_from_name");
+        expect(il2cpp_class_from_name(&img, "Ns", "Box`1") == &k_box_open,
+               "closed generic instantiation (0x15) before open generic definition cannot shadow it");
+        expect(il2cpp_class_from_name(&img, "System", "Byte") == &k_builtin,
+               "dynamic built-in class (desc == nullptr) remains indexed");
+        expect(il2cpp_image_get_class_count(&img) == 9 && il2cpp_image_get_class(&img, 1) == &k_nested &&
+                   il2cpp_image_get_class(&img, 5) == &k_box_closed,
+               "il2cpp_image_get_class_count / il2cpp_image_get_class still expose all entries");
+        // Only 4 indexable top-level classes (Outer, Target, Box`1, System.Byte) -> cap = 8 (not 32).
+        expect(img.class_index.size() == 8u,
+               "class_index capacity is sized to indexable top-level classes only");
+
+        // Image containing ONLY nested/closed-generic classes leaves class_index empty and returns nullptr.
+        Il2CppImage empty_top_img{};
+        empty_top_img.classes = {&k_nested, &k_pruned, &k_only_nested, &k_box_closed};
+        expect(il2cpp_class_from_name(&empty_top_img, "", "Target") == nullptr &&
+                   empty_top_img.class_index.empty(),
+               "image with zero top-level classes leaves class_index empty");
+
+        // Sibling check: class_from_ti on an array of a nested type does not set declaring_type.
+        Dn2CppTypeInfo nested_elem_ti{};
+        nested_elem_ti.name = "Ns.Outer+Inner";
+        Dn2CppTypeInfo nested_arr_ti{};
+        nested_arr_ti.name = "Ns.Outer+Inner[]";
+        nested_arr_ti.flags = DN2CPP_TF_ARRAY;
+        nested_arr_ti.arrayRank = 1;
+        nested_arr_ti.elementType = &nested_elem_ti;
+        Il2CppClass* nested_arr_cls = class_from_ti(&nested_arr_ti);
+        expect(nested_arr_cls != nullptr && nested_arr_cls->declaring_type == nullptr &&
+                   nested_arr_cls->element_class != nullptr &&
+                   !is_indexable_top_level_class(nested_arr_cls),
+               "class_from_ti for array of nested type leaves declaring_type null and sets element_class");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all passed");

@@ -10,6 +10,42 @@ using System.Runtime.Serialization.Formatters.Binary;
 using System.Text;
 using System.Globalization;
 
+// Global-namespace nested-vs-top-level shadowing fixtures for il2cpp_class_from_name().
+// AAAOuter and AAAGenericOuter<T> sort alphabetically before ShadowTarget / GenericNestedTarget
+// so their nested types appear earlier in image->classes and would shadow the top-level classes
+// if nested types or closed generics entered Il2CppImage::class_index.
+public class AAAOuter
+{
+    public class ShadowTarget
+    {
+        public static int NestedMarker() { return 111; }
+    }
+
+    public class OnlyNestedClass
+    {
+        public static int Marker() { return 222; }
+    }
+}
+
+public class ShadowTarget
+{
+    public static int TopLevelMarker() { return 333; }
+}
+
+public class AAAGenericOuter<T>
+{
+    public class GenericNestedTarget
+    {
+        public T Value;
+        public static int NestedMarker() { return 777; }
+    }
+}
+
+public class GenericNestedTarget
+{
+    public static int TopLevelMarker() { return 888; }
+}
+
 namespace RadicalBridgeTest
 {
     // Shaped like I2.Loc.TermData: primitive arrays and lists between strings. The primitives have no
@@ -506,6 +542,29 @@ namespace RadicalBridgeTest
         public void Reset() { _step = 0; _cur = null; }
     }
 
+    public class AAANsOuter
+    {
+        public class NsShadowTarget
+        {
+            public static int NestedMarker() { return 444; }
+        }
+
+        public class NsOnlyNestedClass
+        {
+            public static int Marker() { return 555; }
+        }
+    }
+
+    public class NsShadowTarget
+    {
+        public static int TopLevelMarker() { return 666; }
+    }
+
+    public class GenericHolder<T>
+    {
+        public T Value;
+    }
+
     public class GameBehaviour : UnityEngine.MonoBehaviour
     {
         public static int FinalizedCount;
@@ -997,6 +1056,36 @@ namespace RadicalBridgeTest
         public static IEnumerator TouchCctorEnumerator()
         {
             return new CctorEnumeratorProbe();
+        }
+
+        // Keeps nested-vs-top-level shadowing and closed-generic fixtures reachable in image->classes.
+        public static int TouchClassFromNameTargets()
+        {
+            var a1 = new AAAOuter();
+            var a2 = new AAAOuter.ShadowTarget();
+            var a3 = new AAAOuter.OnlyNestedClass();
+            var a4 = new ShadowTarget();
+            var g1 = new AAAGenericOuter<int>.GenericNestedTarget { Value = 1 };
+            var g2 = new GenericNestedTarget();
+            var n1 = new AAANsOuter();
+            var n2 = new AAANsOuter.NsShadowTarget();
+            var n3 = new AAANsOuter.NsOnlyNestedClass();
+            var n4 = new NsShadowTarget();
+            var h1 = new GenericHolder<int> { Value = 10 };
+            var h2 = new GenericHolder<string> { Value = "hi" };
+            if (a1 == null || a2 == null || a3 == null || a4 == null ||
+                g1 == null || g2 == null || n1 == null || n2 == null ||
+                n3 == null || n4 == null || h1 == null || h2 == null)
+                return -1;
+            return AAAOuter.ShadowTarget.NestedMarker() +
+                   AAAOuter.OnlyNestedClass.Marker() +
+                   ShadowTarget.TopLevelMarker() +
+                   AAAGenericOuter<int>.GenericNestedTarget.NestedMarker() +
+                   GenericNestedTarget.TopLevelMarker() +
+                   AAANsOuter.NsShadowTarget.NestedMarker() +
+                   AAANsOuter.NsOnlyNestedClass.Marker() +
+                   NsShadowTarget.TopLevelMarker() +
+                   g1.Value + h1.Value + h2.Value.Length;
         }
 
         // A parameter the typed invokers can't take (CultureInfo maps to a const intrinsic payload): its method-table
