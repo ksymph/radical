@@ -30,4 +30,4 @@ Limitations: does not model port-side Vita material swaps (unless covered by tar
 
 ## Gate integration
 
-Local gate runs enable `RADICAL_GPU_COST=1` using the port's `vita.cg_programs` and `gate.gpu_cost.shaders.<game>` (or `<gate cache>/gpu-cost/<game>/shader-cache.bin`). A `games.json` entry can set `"gpu_cost": {"env": {...}, "budget_ms": 14}` or `"gpu_cost": false`. The gate prints an "Estimated Vita GPU time" table and warns (without affecting PASS/DIFF/FAIL) on a new >=10-frame segment over budget or a p99/max increase of both >=10% and >=1 ms.
+Local gate runs enable `RADICAL_GPU_COST=1` using the port's `vita.cg_programs` and `gate.gpu_cost.shaders.<game>` (or `<gate cache>/gpu-cost/<game>/shader-cache.bin`). A port's `gate.json` can set `"gpu_cost": {"env": {...}, "budget_ms": 14}` or `"gpu_cost": false`. The gate prints an "Estimated Vita GPU time" table and warns (without affecting PASS/DIFF/FAIL) on a new >=10-frame segment over budget or a p99/max increase of both >=10% and >=1 ms.

@@ -43,7 +43,7 @@ import build  # noqa: E402
 import pack as packs  # noqa: E402
 import vita  # noqa: E402
 import vita_result  # noqa: E402
-from helpers import CSC, csc, fresh  # noqa: E402
+from helpers import CSC, OUT, csc, fresh  # noqa: E402
 
 _fb_spec = importlib.util.spec_from_file_location("radical_find_bash", TOOLS.parent / "find_bash.py")
 _find_bash_mod = importlib.util.module_from_spec(_fb_spec)
@@ -1278,7 +1278,8 @@ class AppVersion(unittest.TestCase):
             self.assertEqual(vita.app_version(version), "01.00")
 
     def test_port_tag_from_nested_pack(self):
-        root = fresh("vita-version-port")
+        OUT.mkdir(parents=True, exist_ok=True)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=OUT, prefix="vita-version-")))
         pack = root / "recovered"
         pack.mkdir()
         for args in (["init", "-q"], ["-c", "user.name=Test", "-c", "user.email=test@example.org",

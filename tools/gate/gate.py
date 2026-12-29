@@ -1,7 +1,7 @@
 """A/B an engine change against a base on every registered game's routes, and say PASS, DIFF or FAIL for each.
 
     python -I tools/gate/gate.py [--candidate WORKTREE|<ref>|<path>] [--base origin/main] [--tier smoke|fast|full]
-                                 [--games rubinite,t2d,...] [--routes name,...] [--jobs 2] [--colab] [--post <pr>]
+                                 [--games game,...] [--routes name,...] [--jobs 2] [--colab] [--post <pr>]
     python -I tools/gate/gate.py --replay N [--tier ...] [--games ...]   # does every route replay? (no A/B)
     python -I tools/gate/gate.py --list
 
@@ -13,8 +13,8 @@ both sides run the same GameAssembly. Every route then runs on both sides, hidde
 game's deterministic settings (RADICAL_FIXED_DT, ...), at most --jobs radical.exe at a time, each in an empty folder.
 Either side can seed a later baseline. Candidates run fresh unless another concurrent gate just ran the same key.
 
-The two runs of a route are compared on: exit code, exception count, the game's trace lines (Rubinite's RUB_DET and
-RUB_TRACE), the engine state hash (RADICAL_STATE_HASH=1, <work>/run/state.tsv; tools/state_diff.py), screenshots at
+The two runs of a route are compared on: exit code, exception count, the game's trace lines,
+the engine state hash (RADICAL_STATE_HASH=1, <work>/run/state.tsv; tools/state_diff.py), screenshots at
 the route's frames byte for byte, and the boss's death frame. The report (report.md, report.json in the run folder)
 gives each route PASS, DIFF (both ran, the runs differ; first differing frame) or FAIL (a run failed, left a
 state record or a requested shot out: missing_evidence, or lacked an expected trace substring: missing_expected). Exit 0 only when every route passes.
@@ -26,9 +26,7 @@ pass. --tier tooling runs only those.
 Several gates may run on one PC at once: builds queue on the cache's build lock (the gate's gate-src worktrees are
 shared), cache entries are published by rename and never rewritten, and a gate's child processes die with it.
 
-The registry is tools/gate/games.json, plus the local config's gate.games (private ports, per-machine entries); the
-port checkouts are the local config's gate.ports.<game>, else <folder>/<port> beside Radical's main checkout. See
-docs/gate.md. Standard library only.
+Each port owns gate.json at its root. See docs/gate.md for checkout discovery and private ports.
 """
 
 import argparse
@@ -91,6 +89,7 @@ RUN_CACHE_VERSION = 3  # 2: facts gzipped; 3: the Vita GPU time estimate (gpu_co
 VITA_CHECK_VERSION = 1  # bump when what the Vita check runs or reads changes outside the registry entry
 TOOL_TESTS_VERSION = 2  # isolate tool tests from previous builds, including when checking older commits
 EXE_CACHE_VERSION = 2  # older entries could contain a different build type than the key requested
+ENGINE_FEATURES = ("physics3d", "navmesh")
 
 
 def log(msg):
@@ -130,14 +129,85 @@ def worktree_root(cfg, checkout):
     return cache_dir(cfg) / "worktrees"
 
 
-def load_registry(cfg):
-    reg = json.loads((HERE / "games.json").read_text(encoding="utf-8"))["games"]
-    extra = local_config.get("gate.games", {}, config=cfg) or {}
-    for name, entry in extra.items():
-        reg[name] = {**reg.get(name, {}), **entry}
+def parse_port_refs(ap, values):
+    port_refs = {}
+    for value in values:
+        game, sep, ref = value.partition("=")
+        if not sep or not game or not ref:
+            ap.error(f"invalid --port-ref {value!r}; expected GAME=REF")
+        port_refs[game] = ref
+    return port_refs
+
+
+def port_names(cfg, checkout):
+    names = {p.name.removesuffix("-radical") for p in checkout.parent.glob("*-radical")
+             if (p / ".git").exists()}
+    return names | set(local_config.get("gate.ports", {}, config=cfg) or {}) | set(
+        local_config.get("gate.games", {}, config=cfg) or {})
+
+
+def port_json(port, commit, path):
+    try:
+        return json.loads(subprocess.check_output(["git", "show", f"{commit}:{path}"], cwd=port))
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"{port} at {commit}: invalid {path} ({exc})") from exc
+
+
+def port_entry(port, commit, local):
+    """Read the manifest from the exact tree used for the build, even in a dirty checkout."""
+    if not git(port, "ls-tree", "--name-only", commit, "--", "gate.json"):
+        return local if "routes" in local else None
+    entry = port_json(port, commit, "gate.json")
+    if not isinstance(entry, dict) or not isinstance(entry.get("routes"), dict) or not entry["routes"]:
+        raise SystemExit(f"{port} at {commit}: gate.json needs a non-empty routes object")
+    # A previously private definition can coexist with a newly published manifest. Keep the
+    # install location without letting an old copy freeze the port's routes or build commands.
+    if "routes" in local:
+        local = {k: local[k] for k in ("port_path", "port_ref", "game_install") if k in local}
+    return {**entry, **local}
+
+
+def load_registry(cfg, *, games=None, port_refs=None, include_unconfigured=False):
+    checkout = main_checkout(REPO)
+    local = local_config.get("gate.games", {}, config=cfg) or {}
+    port_refs = port_refs or {}
+    reg = {}
+    names = port_names(cfg, checkout)
+    unknown = (set(games or []) | set(port_refs)) - names
+    if unknown:
+        raise SystemExit("unknown game " + ", ".join(sorted(unknown)) + "; check gate.ports or sibling checkouts")
+    for game in sorted(games if games is not None else names):
+        settings = local.get(game, {})
+        name = settings.get("port", f"{game}-radical")
+        port = port_checkout(cfg, game, {"port": name, **settings}, checkout)
+        ref = port_refs.get(game) or settings.get("port_ref") or "HEAD"
+        commit = git(port, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+        entry = port_entry(port, commit, settings)
+        if entry is None:
+            if games is not None or game in port_refs or settings or local_config.get(f"gate.ports.{game}", config=cfg):
+                raise SystemExit(f"{game}: no gate.json at {ref} in {port}")
+            continue
+        reg[game] = {**entry, "port": name, "port_path": str(port), "port_ref": ref, "port_commit": commit}
+    return validate_registry(reg, include_unconfigured=include_unconfigured)
+
+
+def validate_registry(reg, *, include_unconfigured=False):
     for game, entry in reg.items():
+        entry = dict(entry)
+        features = entry.get("features", [])
+        if not isinstance(features, list) or any(f not in ENGINE_FEATURES for f in features):
+            raise SystemExit(f"{game}: features must be a list drawn from {ENGINE_FEATURES}")
+        entry["features"] = tuple(f for f in ENGINE_FEATURES if f in features)
         routes = {n: dict(r) for n, r in entry.get("routes", {}).items()}
+        rt = entry.get("runtime", {})
+        for path in [rt.get("schemas"), *(r.get("check") for r in routes.values())]:
+            if path and (rt.get("kind") != "dn2cpp" or
+                         not any(Path(path).is_relative_to(k) for k in rt.get("keep", []))):
+                raise SystemExit(f"{game}: {path} must be retained by a dn2cpp build in runtime.keep")
         for rname, r in routes.items():
+            tiers = r.get("tier", "").split()
+            if not tiers or set(tiers) - {"smoke", "fast", "full"} or r.get("frames", 0) <= 0:
+                raise SystemExit(f"{game}/{rname}: expected a valid tier and positive frame count")
             try:
                 expected = validate_expect(r.get("expect"), where=f"{game}/{rname}")
             except ValueError as exc:
@@ -150,7 +220,12 @@ def load_registry(cfg):
             fast = [r for r in routes.values() if "fast" in r["tier"].split()]
             shortest = min(fast or routes.values(), key=lambda r: r["frames"])
             shortest["tier"] += " smoke"
-    return reg
+    return {g: e for g, e in reg.items() if include_unconfigured or not install_env_missing(e)}
+
+
+def install_env_missing(entry):
+    gi = entry.get("game_install", {})
+    return bool(gi.get("env") and not gi.get("path") and not os.environ.get(gi["env"]))
 
 
 def port_checkout(cfg, game, entry, radical_main):
@@ -629,6 +704,11 @@ def side_commit(spec, repo):
     return commit, f"{commit[:10]} ({spec})"
 
 
+def game_assembly_inputs(runtime):
+    # Only ports that retain their own schemas run the generator as part of the PC build.
+    return (*GA_INPUTS, "tools/typetrees/gen_schema.py") if runtime.get("schemas") else GA_INPUTS
+
+
 def subtree_key(repo, commit, paths, *extra):
     # Resolve all files and directories in one Git call. An absent path has the same marker across commits.
     entries = git(repo, "ls-tree", commit, "--", *paths)
@@ -711,14 +791,13 @@ def first_error(text):
     return (errs[-1] if errs else lines[-1] if lines else "no output")[:400]
 
 
-def configured_build_type(bdir):
-    """The single-config Ninja generator stores its build type in the build directory across checkouts."""
+def configured_build(bdir):
+    """Ninja build directories retain CMake settings across checkouts."""
     try:
         cache = (bdir / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return None
-    match = re.search(r"^CMAKE_BUILD_TYPE:[^=\n]+=(.*)$", cache, re.M)
-    return match[1] if match else None
+    return dict(re.findall(r"^(CMAKE_BUILD_TYPE|RADICAL_PHYSICS3D|RADICAL_NAVMESH):[^=\n]+=(.*)$", cache, re.M))
 
 
 class Builder:
@@ -750,8 +829,12 @@ class Builder:
             self._toolchain = " | ".join(ids)
         return self._toolchain
 
-    def exe(self, commit):
-        key = subtree_key(REPO, commit, EXE_INPUTS, f"exe {EXE_CACHE_VERSION}", self.args.build_type, self.toolchain())
+    def exe(self, commit, features=()):
+        settings = {"CMAKE_BUILD_TYPE": self.args.build_type}
+        settings.update({f"RADICAL_{f.upper()}": "ON" if f in features else "OFF" for f in ENGINE_FEATURES})
+        # The empty feature tuple preserves the existing default executable and run keys.
+        key = subtree_key(REPO, commit, EXE_INPUTS, f"exe {EXE_CACHE_VERSION}", self.args.build_type,
+                          self.toolchain(), *features)
         out = self.cache / "radical" / key[:16]
         self.exe_keys[str(out / EXE)] = key
         self.leases.lease(out)  # before the lookup: prune() never evicts a leased entry
@@ -764,26 +847,27 @@ class Builder:
                 log(f"radical.exe {commit[:10]}: built by another gate meanwhile ({key[:12]})")
                 return out / EXE
             ensure_worktree(REPO, self.src, commit)
-            bdir = self.src / "build"
-            log(f"building radical.exe at {commit[:10]} in {self.src} (log {self.build_log})")
-            if not (bdir / "build.ninja").is_file() or configured_build_type(bdir) != self.args.build_type:
-                if run_logged(["cmake", "-G", "Ninja", "-B", "build", f"-DCMAKE_BUILD_TYPE={self.args.build_type}"],
+            bdir = self.src / "-".join(("build", *features))
+            log(f"building radical.exe at {commit[:10]} in {bdir} (log {self.build_log})")
+            if not (bdir / "build.ninja").is_file() or configured_build(bdir) != settings:
+                if run_logged(["cmake", "-G", "Ninja", "-B", bdir.name, *[f"-D{k}={v}" for k, v in settings.items()]],
                               self.src, self.build_log):
                     raise SystemExit(f"cmake configure failed; see {self.build_log}")
-            if run_logged(["cmake", "--build", "build", "--target", "radical", "-j", str(self.args.build_jobs)],
+            if run_logged(["cmake", "--build", bdir.name, "--target", "radical", "-j", str(self.args.build_jobs)],
                           self.src, self.build_log):
                 raise SystemExit(f"radical.exe build at {commit[:10]} failed; see {self.build_log}")
             check_still_at(self.src, commit, "radical.exe")
-            actual = configured_build_type(bdir)
-            if actual != self.args.build_type:
-                raise SystemExit(f"{bdir}: expected CMAKE_BUILD_TYPE={self.args.build_type}, got {actual!r}; "
+            actual = configured_build(bdir)
+            if actual != settings:
+                raise SystemExit(f"{bdir}: expected {settings}, got {actual!r}; "
                                  "refusing to cache radical.exe")
             tmp = private_name(out)
             shutil.rmtree(tmp, ignore_errors=True)
             tmp.mkdir(parents=True)
             shutil.copy2(bdir / EXE, tmp / EXE)
             (tmp / "key.json").write_text(json.dumps({"commit": commit, "key": key, "build_type": self.args.build_type,
-                                                      "toolchain": self.toolchain()}) + "\n", encoding="utf-8")
+                                                      "features": features, "toolchain": self.toolchain()}) + "\n",
+                                          encoding="utf-8")
             publish(tmp, out)
             self.leases.used(out)
         return out / EXE
@@ -831,15 +915,15 @@ class Builder:
                 raise SystemExit(f"{game}: no prebuilt {ga / 'GameAssembly.dll'}; build it in {port} (docs/gate.md)")
             return {"dir": ga, "il2cpp_data": port / rt["il2cpp_data"] if rt.get("il2cpp_data") else None,
                     "key": "prebuilt", "env": {s["env"]: str(port / s["path"]) for s in rt.get("staged", [])}}
-        # `staged`: files the port's build writes beside the GameAssembly that its runs need (Rubinite's FMOD events
-        # table: without it the routes play differently). Kept with the GameAssembly, passed as their variables.
+        # `staged`: files the port's build writes beside the GameAssembly that its runs need.
+        # Kept with the GameAssembly, passed as their variables.
         # `keep`: other build outputs kept with it, under <entry>/port/<the same path>: the linked assemblies the
         # Colab tool builds its own GameAssembly from, so a Colab run never reads the gate's port worktree, which
         # another gate may be rebuilding.
         # The key: Radical's trees that go into a GameAssembly (the pipeline, runtime/dn2cpp, the dn2cpp pin in
         # tools/recovered/vita.py and its patch), the port's tree, the runtime entry, and the installed game's build
         # (a store update changes the assemblies the port's build reads).
-        key = subtree_key(REPO, commit, GA_INPUTS, game, git(port, "rev-parse", f"{port_commit}^{{tree}}"),
+        key = subtree_key(REPO, commit, game_assembly_inputs(rt), game, git(port, "rev-parse", f"{port_commit}^{{tree}}"),
                           json.dumps({k: v for k, v in rt.items() if k not in ("staged", "keep")}, sort_keys=True),
                           f"dn2cpp {dn2cpp_pin(commit)}", f"game {game_build_id(install)}")
         out = self.cache / "ga" / game / key[:16]
@@ -877,7 +961,7 @@ class Builder:
                 return ga
             ensure_worktree(REPO, self.src, commit)
             pwt = ensure_worktree(port, pwt, port_commit)
-            env, cmd = self.port_command(rt, port, pwt, commit)
+            env, cmd = self.port_command(rt, port, pwt, commit, install)
             log(f"building {game}'s GameAssembly (Radical {commit[:10]}, port {port_commit[:10]}) in {pwt} "
                 f"(log {self.build_log})")
             t0 = time.time()
@@ -901,14 +985,15 @@ class Builder:
             self.leases.used(out)
         return ga
 
-    def port_command(self, spec, port, pwt, commit):
+    def port_command(self, spec, port, pwt, commit, install):
         """(env, cmd) for a port build `spec` ({"build": [...], "build_env": {...}}) run in the port worktree `pwt`
         with the gate's Radical worktree at `commit` and the dn2cpp checkout pinned for it."""
         env = dict(os.environ, RADICAL_ROOT=str(self.src), RADICAL_DN2CPP_ROOT=str(self.dn2cpp(commit)),
                    # No build servers left behind holding files in the gate's worktrees open.
                    MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_USE_MSBUILD_SERVER="0", UseSharedCompilation="false")
         env.pop("RADICAL", None)
-        ctx = {"python": sys.executable, "port": str(port), "port_wt": str(pwt), "radical": str(self.src)}
+        ctx = {"python": sys.executable, "port": str(port), "port_wt": str(pwt), "radical": str(self.src),
+               "install": str(install)}
         env.update({k: expand_vars(v, ctx) for k, v in spec.get("build_env", {}).items()})
         return env, [expand_vars(c, ctx) for c in spec["build"]]
 
@@ -946,7 +1031,7 @@ class Builder:
                 return hit
             ensure_worktree(REPO, self.src, commit)
             pwt = ensure_worktree(port, self.wt_root / entry["port"] / "gate-src", port_commit)
-            env, cmd = self.port_command(entry["vita"], port, pwt, commit)
+            env, cmd = self.port_command(entry["vita"], port, pwt, commit, install)
             log(f"building {game}'s Vita code path (Radical {commit[:10]}, port {port_commit[:10]}) in {pwt} "
                 f"(log {logfile})")
             t0 = time.time()
@@ -1052,7 +1137,9 @@ def game_install(entry, port):
     gi = entry.get("game_install", {})
     if gi.get("path"):
         return local_config.expand(gi["path"])
-    pack = json.loads((port / gi["pack"]).read_text(encoding="utf-8"))
+    if gi.get("env"):
+        return Path(os.environ[gi["env"]]).resolve()
+    pack = port_json(port, entry["port_commit"], gi["pack"])
     return Path(pack["game"]["install"])
 
 
@@ -1106,7 +1193,7 @@ def gpu_cost_setup(cfg, game, entry, src, cache, snap):
 
 def run_base_env(prefixes):
     """The environment a run starts from: this one without any variable that steers Radical or a game (RADICAL_*,
-    and each registered game's <GAME>_* such as RUBINITE_*). A variable left in an agent's shell would otherwise reach
+    and each registered game's <GAME>_*). A variable left in an agent's shell would otherwise reach
     both sides of every route, so the pair would agree with itself and still differ from the baseline and from
     another agent's gate. Runs get only what the registry and the route set."""
     return {k: v for k, v in os.environ.items() if not k.upper().startswith(prefixes)}
@@ -1505,7 +1592,13 @@ def queued_run(job, cache, slots, started, stamp, commit, *, force=False):
 
     def fresh():
         with run_slot(root, slots, label):
-            return run_route(job)
+            facts = run_route(job)
+            if facts["rc"] == 0 and job["route"].get("check"):
+                checker = job["ga"]["kept"] / job["route"]["check"]
+                if run_logged([sys.executable, "-I", "-B", checker, "--check", job["out"] / "work"],
+                              job["out"], job["out"] / "check.log"):
+                    facts["rc"] = "route check failed (see check.log)"
+            return facts
 
     if side == "candidate" and job["same_key"]:
         # Never let the base restore its own candidate, even if the candidate wins the race.
@@ -1578,7 +1671,7 @@ def colab_route(job):
         if k not in ("RADICAL_FIXED_DT", "RADICAL_SYSTEM_LANGUAGE"):
             cmd += ["--env", f"{k}={v}"]
     cmd += ["--env", "RADICAL_STATE_HASH=1"]
-    for k, v in job.get("staged", {}).items():  # the port's staged build outputs (Rubinite's FMOD events table)
+    for k, v in job.get("staged", {}).items():  # the port's staged build outputs
         cmd += ["--upload-env", f"{k}={v}"]
     for p in job["traces"]:
         cmd += ["--trace-prefix", p]
@@ -1643,21 +1736,24 @@ def main(argv=None):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
     cfg = local_config.load()
-    reg = load_registry(cfg)
+    port_refs = parse_port_refs(ap, a.port_ref)
+    selected = a.games.split(",") if a.games else None
+    reg = load_registry(cfg, games=selected, port_refs=port_refs, include_unconfigured=a.list or bool(selected))
     if not a.list:
         tie_children_to_this_process()
     if a.list:
         for g, e in reg.items():
             for rn, r in e.get("routes", {}).items():
                 print(f"{g:<10} {rn:<18} {r.get('tier', ''):<10} {r['frames']:>6} frames"
-                      + (f"  death {r['death']}" if r.get("death") else ""))
+                      + (f"  death {r['death']}" if r.get("death") else "")
+                      + ("  " + ",".join(e["features"]) if e["features"] else "")
+                      + (f"  set {e['game_install']['env']}" if install_env_missing(e) else ""))
         return 0
-    games = a.games.split(",") if a.games else list(reg)
+    games = selected or list(reg)
     for g in games:
-        if g not in reg:
-            raise SystemExit(f"unknown game {g}; registered: {', '.join(reg)}")
+        if install_env_missing(reg[g]):
+            raise SystemExit(f"{g}: set {reg[g]['game_install']['env']} to the game directory")
     want_routes = set((a.routes or a.also_routes or "").split(",")) - {""}
-    port_refs = dict(x.split("=", 1) for x in a.port_ref)
 
     radical_main = main_checkout(REPO)
     schemas = a.schemas or radical_main / "work" / "typetrees"
@@ -1693,9 +1789,8 @@ def main(argv=None):
     plan, ports = [], {}
     for g in games:
         e = reg[g]
-        port = port_checkout(cfg, g, e, radical_main)
-        pref = port_refs.get(g) or e.get("port_ref") or "HEAD"
-        pcommit = git(port, "rev-parse", f"{pref}^{{commit}}")
+        port = Path(e["port_path"])
+        pref, pcommit = e["port_ref"], e["port_commit"]
         ports[g] = (e, port, pcommit)
         routes = {n: r for n, r in e.get("routes", {}).items()
                   if a.tier != "tooling" and (n in want_routes or (not a.routes and a.tier in r.get("tier", "").split()))}
@@ -1786,13 +1881,14 @@ def main(argv=None):
     plan = [p[:5] for p in plan]
     sides = {"base": base_commit, "candidate": cand_commit}
     built = {}
+    local_games = [p for p in plan if p[0] not in colab_games]
+    variants = sorted({e["features"] for _, e, *_ in local_games})
     for side, commit in sides.items():
-        local_games = [p for p in plan if p[0] not in colab_games]
         if not local_games:
             break
-        exe = b.exe(commit)
+        exes = {features: b.exe(commit, features) for features in variants}
         gas = {g: b.game_assembly(g, e, port, pc, commit, installs[g]) for g, e, port, pc, _ in local_games}
-        built[side] = (exe, gas)
+        built[side] = (exes, gas)
     colab_info = {}
     for g, e, port, pc, _ in plan:
         if g not in colab_games:
@@ -1810,6 +1906,9 @@ def main(argv=None):
     runtime = ", ".join(f"{g} GA {built['base'][1][g]['key']}" + (
         "" if built['base'][1][g]['key'] == built['candidate'][1][g]['key'] else f"→{built['candidate'][1][g]['key']}")
         for g, *_ in plan if g not in colab_games) or ("colab" if plan else "no game runs")
+    if local_games:
+        runtime += "; engine features " + ", ".join(f"{g} {'+'.join(e['features']) or 'default'}"
+                                                     for g, e, *_ in local_games)
     if plan:
         runtime += "; game build " + ", ".join(f"{g} {game_build_id(installs[g])}" for g, *_ in plan)
         runtime += "; route files " + ", ".join(f"{g} {route_ids[g]} (port {pc[:10]})" for g, _, _, pc, _ in plan)
@@ -1818,7 +1917,7 @@ def main(argv=None):
     rcache = RunCache(b.cache / "runs", cfg)
     if not a.no_base_cache and not a.replay:
         rcache.verify = 1.0 if a.verify_base_cache else rcache.verify
-    machine, schemas_id = machine_id(), content_fingerprint(schemas)
+    machine, schema_ids = machine_id(), {}
     game_builds = {g: game_build_id(installs[g]) for g, *_ in plan}
     slots = int(local_config.get("gate.run_slots", 2, config=cfg))
     if slots < 1:
@@ -1843,9 +1942,14 @@ def main(argv=None):
                 continue
             install = installs[g]
             for side in ([f"run{i + 1}" for i in range(a.replay)] if a.replay else sides):
-                exe, gas = built["base" if a.replay else side]
+                exes, gas = built["base" if a.replay else side]
+                exe = exes[e["features"]]
+                kept_schemas = e["runtime"].get("schemas")
+                schema_dir = gas[g]["kept"] / kept_schemas if kept_schemas and not a.schemas else schemas
+                if schema_dir not in schema_ids:
+                    schema_ids[schema_dir] = content_fingerprint(schema_dir)
                 jobs.append({"game": g, "name": rn, "side": side, "route": r, "exe": exe, "ga": gas[g],
-                             "install": install, "port": port, "route_root": route_roots[g], "schemas": schemas,
+                             "install": install, "port": port, "route_root": route_roots[g], "schemas": schema_dir,
                              "env": e.get("env", {}),
                              "traces": e.get("traces", []), "death_prefix": e.get("death"),
                              "env_prefixes": env_prefixes,
@@ -1854,9 +1958,9 @@ def main(argv=None):
                              "out": out / g / rn / side})
                 if side in ("base", "candidate", "run1"):
                     exe_key = b.exe_keys[str(exe)]
-                    jobs[-1]["cache_fields"] = base_key_fields(exe_key, gas[g], game_builds[g], schemas_id, machine,
-                                                               g, e, r, route_roots[g],
-                                                               (gpu_costs[g] or {}).get("id"))
+                    jobs[-1]["cache_fields"] = base_key_fields(
+                        exe_key, gas[g], game_builds[g], schema_ids[schema_dir], machine,
+                        g, e, r, route_roots[g], (gpu_costs[g] or {}).get("id"))
                     jobs[-1]["cache_key"] = base_key(jobs[-1]["cache_fields"])
                     if side == "candidate":
                         # Identical keys still need two independent samples.

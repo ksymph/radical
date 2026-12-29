@@ -1160,32 +1160,13 @@ radical_add_test(cdram_lru_eviction SOURCES tests/render/cdram_lru_eviction_test
   # The notices of the libraries compiled in travel with the binary.
   configure_file(${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES ${CMAKE_BINARY_DIR}/THIRD_PARTY_NOTICES COPYONLY)
 
-  # The build-time log (docs/build.md): a line per build that links radical (target "radical") and one per build of
-  # every default target that links anything ("all"), appended to a TSV outside the checkout. It reads only
-  # .ninja_log and ccache's stats log and can't fail the build.
+  # Best-effort Ninja build timings (docs/build.md).
   radical_build_setting(RADICAL_BUILD_TIMES times "${_radical_cache_home}/build-times.tsv" RADICAL_BUILD_TIMES_FILE)
   if(RADICAL_BUILD_TIMES_FILE MATCHES "^([Oo][Nn]|1|auto)$")
     set(RADICAL_BUILD_TIMES_FILE "${_radical_cache_home}/build-times.tsv")
   endif()
   if(NOT RADICAL_BUILD_TIMES_FILE STREQUAL "off" AND CMAKE_GENERATOR MATCHES "Ninja")
-    set(_radical_times_cmd ${CMAKE_COMMAND} "-DTIMES=${RADICAL_BUILD_TIMES_FILE}" "-DCHECKOUT=${CMAKE_SOURCE_DIR}"
-        "-DBUILD_DIR=${CMAKE_BINARY_DIR}" "-DCCACHE=${RADICAL_CCACHE_USED}")
-    set(_radical_times_script -P "${CMAKE_SOURCE_DIR}/tools/build_times.cmake")
-    add_custom_command(TARGET radical POST_BUILD
-      COMMAND ${_radical_times_cmd} -DTARGET=radical ${_radical_times_script} VERBATIM)
-    set(_radical_all_exes)
-    foreach(t IN LISTS radical_targets)
-      get_target_property(t_type ${t} TYPE)
-      get_target_property(t_excluded ${t} EXCLUDE_FROM_ALL)
-      if(t_type STREQUAL "EXECUTABLE" AND NOT t_excluded)
-        list(APPEND _radical_all_exes ${t})
-      endif()
-    endforeach()
-    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/build-times.stamp
-      COMMAND ${_radical_times_cmd} -DTARGET=all ${_radical_times_script}
-      COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_BINARY_DIR}/build-times.stamp
-      DEPENDS ${_radical_all_exes} VERBATIM)
-    add_custom_target(radical_build_times ALL DEPENDS ${CMAKE_BINARY_DIR}/build-times.stamp)
+    include(tools/build_times.cmake)
   endif()
 elseif(RADICAL_SWITCH)
   include(hosts/switch/switch.cmake)
