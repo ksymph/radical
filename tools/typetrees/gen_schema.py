@@ -6,7 +6,8 @@ Player builds strip the type trees of engine classes, so the loader needs the fi
 every class for the exact Unity version that wrote a file. This tool reads them from a TPK type
 tree package (by default the lzma.tpk that ships inside UnityPy, built by AssetRipper from its
 TypeTreeDumps archive) and writes work/typetrees/<version>.bin. For each class it takes the
-newest TPK entry at or below the requested version, like UnityPy does.
+newest TPK entry at or below the requested version, like UnityPy does. A local .bin.stamp
+beside each schema lets repeat runs verify the inputs and output before importing the parser.
 
 The TypeTreeDumps archive carries no licence, so the generated files stay in work/ (gitignored)
 and are regenerated at setup time; nothing derived from them is committed.
@@ -35,12 +36,12 @@ followed by that many bytes (UTF-8, no terminator).
 """
 
 import argparse
-import os
+from hashlib import sha256
+from importlib.util import find_spec
+from io import BytesIO
+from pathlib import Path
 import struct
 import sys
-
-from tpk_ar import TpkFile
-from tpk_ar.enums import TpkUnityClassFlags
 
 
 def parse_version(s):
@@ -55,13 +56,16 @@ def parse_version(s):
     return (major << 48) | (minor << 32) | (build << 16) | (t << 8) | n
 
 
-def load_tpk(path):
-    if path is None:
-        from UnityPy.helpers.Tpk import get_typetree
+def package_files(name):
+    # Importing even tpk_ar can initialize all of UnityPy. Read resources without importing either.
+    spec = find_spec(name)
+    if spec is None:
+        raise ModuleNotFoundError(f"No module named '{name}'")
+    return spec.loader.get_resource_reader(name).files()
 
-        return get_typetree(), "UnityPy bundled lzma.tpk"
-    with open(path, "rb") as f:
-        return TpkFile.parse(f).GetDataBlob(), os.path.basename(path)
+
+def digests(*parts):
+    return b"".join(sha256(part).digest() for part in parts)
 
 
 def entry_for(version, entries):
@@ -75,8 +79,9 @@ def entry_for(version, entries):
     return ret
 
 
-def write_schema(tpk, source, version_str, out_path):
-    version = parse_version(version_str)
+def write_schema(tpk, source, version_str, version, out_path):
+    from tpk_ar.enums import TpkUnityClassFlags
+
     strings, index = [], {}
 
     def sid(s):
@@ -130,23 +135,46 @@ def write_schema(tpk, source, version_str, out_path):
         for level, tflags, ver, typ, nm, size, meta in nodes:
             out += struct.pack("<BBhIIiI", level, tflags & 0xFF, ver, typ, nm, size, meta)
 
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(out)
     with_layout = sum(1 for c in classes if c[5])
     print(f"{out_path}: {len(classes)} classes ({with_layout} with a release layout), "
           f"{len(strings)} strings, {len(common_entries)} common strings, {len(out)} bytes")
+    return out
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("versions", nargs="+", help="exact Unity versions, e.g. 6000.0.60f1")
-    ap.add_argument("--out", default=os.path.join("work", "typetrees"), help="output directory")
-    ap.add_argument("--tpk", help="TPK file to read instead of UnityPy's bundled one")
-    args = ap.parse_args()
-    tpk, source = load_tpk(args.tpk)
+    ap.add_argument("--out", type=Path, default=Path("work/typetrees"), help="output directory")
+    ap.add_argument("--tpk", type=Path, help="TPK file to read instead of UnityPy's bundled one")
+    args = ap.parse_args(argv)
+    if args.tpk is None:
+        data = package_files("UnityPy").joinpath("resources").joinpath("lzma.tpk").read_bytes()
+        source = "UnityPy bundled lzma.tpk"
+    else:
+        data, source = args.tpk.read_bytes(), args.tpk.name
+    parser = sorted(package_files("tpk_ar").iterdir(), key=lambda p: p.name)
+    inputs = digests(Path(__file__).read_bytes(), data, source.encode(),
+                     *(p.read_bytes() for p in parser if p.name.endswith(".py")))
+    tpk = None
     for v in args.versions:
-        write_schema(tpk, source, v, os.path.join(args.out, v + ".bin"))
+        version = parse_version(v)
+        path = args.out / (v + ".bin")
+        stamp = path.with_suffix(".bin.stamp")
+        key = inputs + digests(v.encode())
+        try:
+            if stamp.read_bytes() == key + digests(path.read_bytes()):
+                print(f"{path}: up to date")
+                continue
+        except FileNotFoundError:
+            pass
+        if tpk is None:
+            from tpk_ar import TpkFile
+
+            tpk = TpkFile.parse(BytesIO(data)).GetDataBlob()
+        out = write_schema(tpk, source, v, version, path)
+        stamp.write_bytes(key + digests(out))
     return 0
 
 
