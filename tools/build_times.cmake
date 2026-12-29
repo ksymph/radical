@@ -1,5 +1,5 @@
 # Included at configure time, then run with cmake -P before compilation, after radical links and after all
-# default executables link. The two reports share one start time and one pair of log offsets (docs/build.md).
+# default targets finish. The two reports share one start time and one pair of log offsets (docs/build.md).
 if(NOT CMAKE_SCRIPT_MODE_FILE)
   set(_times_cmd "${CMAKE_COMMAND}" "-DTIMES=${RADICAL_BUILD_TIMES_FILE}" "-DCHECKOUT=${CMAKE_SOURCE_DIR}"
       "-DBUILD_DIR=${CMAKE_BINARY_DIR}" "-DCCACHE=${RADICAL_CCACHE_USED}")
@@ -22,8 +22,13 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
       if(kind MATCHES "^(EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY)$")
         add_dependencies(${t} radical_build_start)
         get_target_property(skip ${t} EXCLUDE_FROM_ALL)
-        if(kind STREQUAL "EXECUTABLE" AND NOT excluded AND NOT skip)
-          list(APPEND _times_exes ${t})
+        if(NOT excluded AND NOT skip)
+          if(kind STREQUAL "OBJECT_LIBRARY")
+            # A standalone object library has no link output to make the all stamp dirty.
+            list(APPEND _times_outputs "$<TARGET_OBJECTS:${t}>")
+          else()
+            list(APPEND _times_outputs ${t})
+          endif()
         endif()
       endif()
     endforeach()
@@ -31,16 +36,16 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
     foreach(child IN LISTS children)
       radical_time_targets("${child}" "${excluded}")
     endforeach()
-    set(_times_exes "${_times_exes}" PARENT_SCOPE)
+    set(_times_outputs "${_times_outputs}" PARENT_SCOPE)
   endfunction()
-  set(_times_exes "")
+  set(_times_outputs "")
   radical_time_targets("${CMAKE_SOURCE_DIR}" FALSE)
   add_custom_command(TARGET radical POST_BUILD
     COMMAND ${_times_cmd} -DTARGET=radical -P "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
   add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/build-times.stamp"
     COMMAND ${_times_cmd} -DTARGET=all -P "${CMAKE_CURRENT_LIST_FILE}"
     COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_BINARY_DIR}/build-times.stamp"
-    DEPENDS ${_times_exes} VERBATIM)
+    DEPENDS ${_times_outputs} VERBATIM)
   add_custom_target(radical_build_times ALL DEPENDS "${CMAKE_BINARY_DIR}/build-times.stamp")
   return()
 endif()

@@ -20,7 +20,7 @@ Pinned `FetchContent` dependencies (`Box2D`, `libogg`, `libvorbis`, `stb`, `Wuff
 
 With Ninja, `tools/build_times.cmake` appends a row to `%LOCALAPPDATA%\radical\build-times.tsv` whenever `radical` or `all` builds work (never failing the build on error): `time`, `checkout`, `build_dir`, `target`, `seconds`, `compiles`, `ccache_hits`, `ccache_misses`, `hit_rate`.
 
-The `radical_build_start` step records the positions of `.ninja_log` and `ccache-stats.log` before compilation, even on a no-op build. A no-op adds no TSV row. The `radical` row covers work completed by the time the engine links. The `all` row covers the same invocation through the last default executable. Seconds run from Ninja startup through each report. When Ninja regenerates the CMake files and restarts, timing begins at the restart. When comparing builds, use one row per invocation because the two rows overlap.
+The `radical_build_start` step records the positions of `.ninja_log` and `ccache-stats.log` before compilation, even on a no-op build. A no-op adds no TSV row. The `radical` row covers work completed by the time the engine links. The `all` row covers the same invocation through the last default library or executable. Seconds run from Ninja startup through each report. When Ninja regenerates the CMake files and restarts, timing begins at the restart. When comparing builds, use one row per invocation because the two rows overlap.
 
 ## Settings
 

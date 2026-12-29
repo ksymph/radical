@@ -59,7 +59,7 @@ class BuildTimesTest(unittest.TestCase):
             main.write_text("int main(void) { return 0; }\n")
             (root / "helper").mkdir()
             (root / "helper/other.c").write_text("int main(void) { return 1; }\n")
-            (root / "helper/CMakeLists.txt").write_text("add_executable(other other.c)\n")
+            (root / "helper/CMakeLists.txt").write_text("add_library(other OBJECT other.c)\n")
             (root / "excluded.c").write_text("#error excluded from all\n")
             project = root / "CMakeLists.txt"
             project.write_text(f"""\
@@ -110,6 +110,11 @@ include("{SCRIPT.as_posix()}")
             elapsed = time.monotonic() - start
             self.assertEqual(counts()[-1], ("all", "2", "2", "0"))
             self.assertLessEqual(float(rows()[-1]["seconds"]), elapsed + 1)  # older CMake has second precision
+
+            (root / "helper/other.c").touch()  # no executable needs to relink
+            before = len(rows())
+            run("cmake", "--build", build)
+            self.assertEqual(counts()[before:], [("all", "1", "1", "0")])
 
             times.unlink()
             times.mkdir()  # a broken log destination must not break linking
