@@ -58,7 +58,7 @@ class ColabResultTest(unittest.TestCase):
 
     def test_trace_split_is_a_diff_from_its_frame(self):
         r = verdict.colab_result(ab(traces_identical=False, first_trace_diff={
-            "line": 4, "base": "RUB_TRACE f=812 hp=3", "pr": "RUB_TRACE f=812 hp=2"}), {})
+            "line": 4, "base": "PLAY_TRACE f=812 hp=3", "pr": "PLAY_TRACE f=812 hp=2"}), {})
         self.assertEqual((r["status"], r["first"]), ("DIFF", 812))
         self.assertIn("traces part at line 5 (f=812)", r["notes"])
 
@@ -84,13 +84,13 @@ class ColabReportTest(unittest.TestCase):
             "colab_tool": {"name": "colab_build.py", "sha256": "0123456789abcdef" * 4, "bytes": 336424}}
 
     def test_colab_rows_say_reduced_and_the_footer_names_the_tool(self):
-        rows = [{"game": "rubinite", "route": "beast-win", "frames": 16025, "first": None, "death": (2766, 2766),
+        rows = [{"game": "alpha", "route": "boss", "frames": 16025, "first": None, "death": (2766, 2766),
                  **verdict.colab_result(ab(), {"death": 2766})},
-                {"game": "t2d", "route": "level1", "frames": 3100, "status": "PASS", "first": None, "notes": [],
+                {"game": "beta", "route": "level1", "frames": 3100, "status": "PASS", "first": None, "notes": [],
                  "death": (None, None)}]
         md = verdict.report_md(rows, self.META)
-        self.assertIn("| rubinite | beast-win | 16025 | **PASS** (reduced) |", md)
-        self.assertIn("| t2d | level1 | 3100 | **PASS** |  |", md)
+        self.assertIn("| alpha | boss | 16025 | **PASS** (reduced) |", md)
+        self.assertIn("| beta | level1 | 3100 | **PASS** |  |", md)
         self.assertIn("2 pass, 0 diff, 0 fail (1 with reduced coverage: Colab compares traces, death frames and exit "
                       "codes only).", md)
         self.assertIn("Colab tool: colab_build.py sha256 0123456789abcdef (336424 bytes).", md)
@@ -106,9 +106,9 @@ class ChecksReportTest(unittest.TestCase):
 
     def test_checks_table_failures_and_the_base(self):
         checks = [
-            {"check": "vita", "game": "t2d", "status": "FAIL", "seconds": 212, "base": "PASS",
+            {"check": "vita", "game": "beta", "status": "FAIL", "seconds": 212, "base": "PASS",
              "error": "error: castclass requires the runtime identity of 'X' | y"},
-            {"check": "vita", "game": "rubinite", "status": "PASS", "cached": True, "summary": "277 C++ files, 369 MiB"},
+            {"check": "vita", "game": "alpha", "status": "PASS", "cached": True, "summary": "277 C++ files, 369 MiB"},
             {"check": "tool tests", "game": "", "status": "FAIL", "seconds": 300, "base": "FAIL", "suites": [
                 {"dir": "tools/tests", "status": "PASS", "ran": 10, "error": ""},
                 {"dir": "tools/recovered/tests", "status": "FAIL", "ran": 206, "error": "2 failed: a (b)"}]},
@@ -116,9 +116,9 @@ class ChecksReportTest(unittest.TestCase):
         md = verdict.report_md([], {**self.META, "checks": checks})
         self.assertIn("No game runs.", md)
         self.assertNotIn("| Game | Route |", md)
-        self.assertIn("| vita | t2d | **FAIL** | 212 s | `error: castclass requires the runtime identity of 'X' \\| y`; "
+        self.assertIn("| vita | beta | **FAIL** | 212 s | `error: castclass requires the runtime identity of 'X' \\| y`; "
                       "base: PASS (the change brought it) |", md)
-        self.assertIn("| vita | rubinite | **PASS** | cached | 277 C++ files, 369 MiB |", md)
+        self.assertIn("| vita | alpha | **PASS** | cached | 277 C++ files, 369 MiB |", md)
         self.assertIn("| tool tests |  | **FAIL** | 300 s | `tools/recovered/tests`: 2 failed: a (b); "
                       "base: FAIL (not this change's) |", md)
         self.assertIn("0 pass, 0 diff, 0 fail; checks 1 pass, 2 fail.", md)
@@ -156,7 +156,7 @@ out.mkdir(parents=True, exist_ok=True)
 if "--no-report" not in " ".join(a):
     (out / "ab-report.json").write_text(json.dumps({
         "base": {"rc": 0}, "pr": {"rc": 0}, "traces_identical": False,
-        "first_trace_diff": {"line": 2, "base": "RUB_TRACE f=40 a", "pr": "RUB_TRACE f=40 b"},
+        "first_trace_diff": {"line": 2, "base": "PLAY_TRACE f=40 a", "pr": "PLAY_TRACE f=40 b"},
         "shot_results": [], "death_frame": {"base": 90, "pr": 95}}))
 """
 
@@ -194,7 +194,7 @@ class ColabToolTest(unittest.TestCase):
         port = self.dir / "port"
         return {"out": self.dir / "g" / "r" / "colab", "port_wt": port, "radical": self.dir / "radical",
                 "base_ref": "a" * 40, "cand_ref": "WORKTREE", "env": {"RADICAL_FIXED_DT": "50", "GAME_X": "1"},
-                "staged": {"RUBINITE_FMOD_EVENTS": str(self.dir / "events.json")}, "traces": ["RUB_TRACE "],
+                "staged": {"GAME_EVENTS": str(self.dir / "events.json")}, "traces": ["PLAY_TRACE "],
                 "linked": self.dir / "linked",
                 "route": {"frames": 100, "input": "in.txt", "calls": "calls.txt", "death": 90, **route}}
 
@@ -206,8 +206,8 @@ class ColabToolTest(unittest.TestCase):
         for flag, value in (("--radical", str(j["radical"])), ("--base-ref", "a" * 40), ("--pr-ref", "WORKTREE"),
                             ("--frames", "100"), ("--fixed-dt", "50"), ("--out", str(j["out"])),
                             ("--route", str(j["port_wt"] / "in.txt")), ("--calls", str(j["port_wt"] / "calls.txt")),
-                            ("--trace-prefix", "RUB_TRACE "), ("--linked", str(j["linked"])),
-                            ("--upload-env", f"RUBINITE_FMOD_EVENTS={self.dir / 'events.json'}")):
+                            ("--trace-prefix", "PLAY_TRACE "), ("--linked", str(j["linked"])),
+                            ("--upload-env", f"GAME_EVENTS={self.dir / 'events.json'}")):
             self.assertEqual(a[a.index(flag) + 1], value, flag)
         self.assertIn("--ab", a)
         self.assertIn("--no-dxvk", a)

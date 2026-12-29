@@ -1,7 +1,7 @@
 """A/B an engine change against a base on every registered game's routes, and say PASS, DIFF or FAIL for each.
 
     python -I tools/gate/gate.py [--candidate WORKTREE|<ref>|<path>] [--base origin/main] [--tier smoke|fast|full]
-                                 [--games rubinite,t2d,...] [--routes name,...] [--jobs 2] [--colab] [--post <pr>]
+                                 [--games game,...] [--routes name,...] [--jobs 2] [--colab] [--post <pr>]
     python -I tools/gate/gate.py --replay N [--tier ...] [--games ...]   # does every route replay? (no A/B)
     python -I tools/gate/gate.py --list
 
@@ -13,8 +13,8 @@ both sides run the same GameAssembly. Every route then runs on both sides, hidde
 game's deterministic settings (RADICAL_FIXED_DT, ...), at most --jobs radical.exe at a time, each in an empty folder.
 Either side can seed a later baseline. Candidates run fresh unless another concurrent gate just ran the same key.
 
-The two runs of a route are compared on: exit code, exception count, the game's trace lines (Rubinite's RUB_DET and
-RUB_TRACE), the engine state hash (RADICAL_STATE_HASH=1, <work>/run/state.tsv; tools/state_diff.py), screenshots at
+The two runs of a route are compared on: exit code, exception count, the game's trace lines,
+the engine state hash (RADICAL_STATE_HASH=1, <work>/run/state.tsv; tools/state_diff.py), screenshots at
 the route's frames byte for byte, and the boss's death frame. The report (report.md, report.json in the run folder)
 gives each route PASS, DIFF (both ran, the runs differ; first differing frame) or FAIL (a run failed, left a
 state record or a requested shot out: missing_evidence, or lacked an expected trace substring: missing_expected). Exit 0 only when every route passes.
@@ -26,9 +26,7 @@ pass. --tier tooling runs only those.
 Several gates may run on one PC at once: builds queue on the cache's build lock (the gate's gate-src worktrees are
 shared), cache entries are published by rename and never rewritten, and a gate's child processes die with it.
 
-The registry is tools/gate/games.json, plus the local config's gate.games (private ports, per-machine entries); the
-port checkouts are the local config's gate.ports.<game>, else <folder>/<port> beside Radical's main checkout. See
-docs/gate.md. Standard library only.
+Each port owns gate.json at its root. See docs/gate.md for checkout discovery and private ports.
 """
 
 import argparse
@@ -131,12 +129,71 @@ def worktree_root(cfg, checkout):
     return cache_dir(cfg) / "worktrees"
 
 
-def load_registry(cfg, *, include_unconfigured=False):
-    reg = json.loads((HERE / "games.json").read_text(encoding="utf-8"))["games"]
-    extra = local_config.get("gate.games", {}, config=cfg) or {}
-    for name, entry in extra.items():
-        reg[name] = {**reg.get(name, {}), **entry}
+def parse_port_refs(ap, values):
+    port_refs = {}
+    for value in values:
+        game, sep, ref = value.partition("=")
+        if not sep or not game or not ref:
+            ap.error(f"invalid --port-ref {value!r}; expected GAME=REF")
+        port_refs[game] = ref
+    return port_refs
+
+
+def port_names(cfg, checkout):
+    names = {p.name.removesuffix("-radical") for p in checkout.parent.glob("*-radical")
+             if (p / ".git").exists()}
+    return names | set(local_config.get("gate.ports", {}, config=cfg) or {}) | set(
+        local_config.get("gate.games", {}, config=cfg) or {})
+
+
+def port_json(port, commit, path):
+    try:
+        return json.loads(subprocess.check_output(["git", "show", f"{commit}:{path}"], cwd=port))
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"{port} at {commit}: invalid {path} ({exc})") from exc
+
+
+def port_entry(port, commit, local):
+    """Read the manifest from the exact tree used for the build, even in a dirty checkout."""
+    if not git(port, "ls-tree", "--name-only", commit, "--", "gate.json"):
+        return local if "routes" in local else None
+    entry = port_json(port, commit, "gate.json")
+    if not isinstance(entry, dict) or not isinstance(entry.get("routes"), dict) or not entry["routes"]:
+        raise SystemExit(f"{port} at {commit}: gate.json needs a non-empty routes object")
+    # A previously private definition can coexist with a newly published manifest. Keep the
+    # install location without letting an old copy freeze the port's routes or build commands.
+    if "routes" in local:
+        local = {k: local[k] for k in ("port_path", "port_ref", "game_install") if k in local}
+    return {**entry, **local}
+
+
+def load_registry(cfg, *, games=None, port_refs=None, include_unconfigured=False):
+    checkout = main_checkout(REPO)
+    local = local_config.get("gate.games", {}, config=cfg) or {}
+    port_refs = port_refs or {}
+    reg = {}
+    names = port_names(cfg, checkout)
+    unknown = (set(games or []) | set(port_refs)) - names
+    if unknown:
+        raise SystemExit("unknown game " + ", ".join(sorted(unknown)) + "; check gate.ports or sibling checkouts")
+    for game in sorted(games if games is not None else names):
+        settings = local.get(game, {})
+        name = settings.get("port", f"{game}-radical")
+        port = port_checkout(cfg, game, {"port": name, **settings}, checkout)
+        ref = port_refs.get(game) or settings.get("port_ref") or "HEAD"
+        commit = git(port, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+        entry = port_entry(port, commit, settings)
+        if entry is None:
+            if games is not None or game in port_refs or settings or local_config.get(f"gate.ports.{game}", config=cfg):
+                raise SystemExit(f"{game}: no gate.json at {ref} in {port}")
+            continue
+        reg[game] = {**entry, "port": name, "port_path": str(port), "port_ref": ref, "port_commit": commit}
+    return validate_registry(reg, include_unconfigured=include_unconfigured)
+
+
+def validate_registry(reg, *, include_unconfigured=False):
     for game, entry in reg.items():
+        entry = dict(entry)
         features = entry.get("features", [])
         if not isinstance(features, list) or any(f not in ENGINE_FEATURES for f in features):
             raise SystemExit(f"{game}: features must be a list drawn from {ENGINE_FEATURES}")
@@ -148,6 +205,9 @@ def load_registry(cfg, *, include_unconfigured=False):
                          not any(Path(path).is_relative_to(k) for k in rt.get("keep", []))):
                 raise SystemExit(f"{game}: {path} must be retained by a dn2cpp build in runtime.keep")
         for rname, r in routes.items():
+            tiers = r.get("tier", "").split()
+            if not tiers or set(tiers) - {"smoke", "fast", "full"} or r.get("frames", 0) <= 0:
+                raise SystemExit(f"{game}/{rname}: expected a valid tier and positive frame count")
             try:
                 expected = validate_expect(r.get("expect"), where=f"{game}/{rname}")
             except ValueError as exc:
@@ -855,8 +915,8 @@ class Builder:
                 raise SystemExit(f"{game}: no prebuilt {ga / 'GameAssembly.dll'}; build it in {port} (docs/gate.md)")
             return {"dir": ga, "il2cpp_data": port / rt["il2cpp_data"] if rt.get("il2cpp_data") else None,
                     "key": "prebuilt", "env": {s["env"]: str(port / s["path"]) for s in rt.get("staged", [])}}
-        # `staged`: files the port's build writes beside the GameAssembly that its runs need (Rubinite's FMOD events
-        # table: without it the routes play differently). Kept with the GameAssembly, passed as their variables.
+        # `staged`: files the port's build writes beside the GameAssembly that its runs need.
+        # Kept with the GameAssembly, passed as their variables.
         # `keep`: other build outputs kept with it, under <entry>/port/<the same path>: the linked assemblies the
         # Colab tool builds its own GameAssembly from, so a Colab run never reads the gate's port worktree, which
         # another gate may be rebuilding.
@@ -1079,7 +1139,7 @@ def game_install(entry, port):
         return local_config.expand(gi["path"])
     if gi.get("env"):
         return Path(os.environ[gi["env"]]).resolve()
-    pack = json.loads((port / gi["pack"]).read_text(encoding="utf-8"))
+    pack = port_json(port, entry["port_commit"], gi["pack"])
     return Path(pack["game"]["install"])
 
 
@@ -1133,7 +1193,7 @@ def gpu_cost_setup(cfg, game, entry, src, cache, snap):
 
 def run_base_env(prefixes):
     """The environment a run starts from: this one without any variable that steers Radical or a game (RADICAL_*,
-    and each registered game's <GAME>_* such as RUBINITE_*). A variable left in an agent's shell would otherwise reach
+    and each registered game's <GAME>_*). A variable left in an agent's shell would otherwise reach
     both sides of every route, so the pair would agree with itself and still differ from the baseline and from
     another agent's gate. Runs get only what the registry and the route set."""
     return {k: v for k, v in os.environ.items() if not k.upper().startswith(prefixes)}
@@ -1611,7 +1671,7 @@ def colab_route(job):
         if k not in ("RADICAL_FIXED_DT", "RADICAL_SYSTEM_LANGUAGE"):
             cmd += ["--env", f"{k}={v}"]
     cmd += ["--env", "RADICAL_STATE_HASH=1"]
-    for k, v in job.get("staged", {}).items():  # the port's staged build outputs (Rubinite's FMOD events table)
+    for k, v in job.get("staged", {}).items():  # the port's staged build outputs
         cmd += ["--upload-env", f"{k}={v}"]
     for p in job["traces"]:
         cmd += ["--trace-prefix", p]
@@ -1676,7 +1736,9 @@ def main(argv=None):
             stream.reconfigure(encoding="utf-8", errors="replace")
 
     cfg = local_config.load()
-    reg = load_registry(cfg, include_unconfigured=a.list or bool(a.games))
+    port_refs = parse_port_refs(ap, a.port_ref)
+    selected = a.games.split(",") if a.games else None
+    reg = load_registry(cfg, games=selected, port_refs=port_refs, include_unconfigured=a.list or bool(selected))
     if not a.list:
         tie_children_to_this_process()
     if a.list:
@@ -1687,14 +1749,11 @@ def main(argv=None):
                       + ("  " + ",".join(e["features"]) if e["features"] else "")
                       + (f"  set {e['game_install']['env']}" if install_env_missing(e) else ""))
         return 0
-    games = a.games.split(",") if a.games else list(reg)
+    games = selected or list(reg)
     for g in games:
-        if g not in reg:
-            raise SystemExit(f"unknown game {g}; registered: {', '.join(reg)}")
         if install_env_missing(reg[g]):
             raise SystemExit(f"{g}: set {reg[g]['game_install']['env']} to the game directory")
     want_routes = set((a.routes or a.also_routes or "").split(",")) - {""}
-    port_refs = dict(x.split("=", 1) for x in a.port_ref)
 
     radical_main = main_checkout(REPO)
     schemas = a.schemas or radical_main / "work" / "typetrees"
@@ -1730,9 +1789,8 @@ def main(argv=None):
     plan, ports = [], {}
     for g in games:
         e = reg[g]
-        port = port_checkout(cfg, g, e, radical_main)
-        pref = port_refs.get(g) or e.get("port_ref") or "HEAD"
-        pcommit = git(port, "rev-parse", f"{pref}^{{commit}}")
+        port = Path(e["port_path"])
+        pref, pcommit = e["port_ref"], e["port_commit"]
         ports[g] = (e, port, pcommit)
         routes = {n: r for n, r in e.get("routes", {}).items()
                   if a.tier != "tooling" and (n in want_routes or (not a.routes and a.tier in r.get("tier", "").split()))}

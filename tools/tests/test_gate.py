@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -17,7 +18,7 @@ _spec.loader.exec_module(gate)
 
 
 def facts(**kw):
-    f = {"rc": 0, "exceptions": 2, "log_lines": 100, "traces": ["RUB_TRACE f=2 a", "RUB_TRACE f=5 b dead=True"],
+    f = {"rc": 0, "exceptions": 2, "log_lines": 100, "traces": ["PLAY_TRACE f=2 a", "PLAY_TRACE f=5 b dead=True"],
          "death": 5, "state": [(1, "aa"), (2, "bb")], "shots": {"shot-100-backbuffer.png": "x"}}
     f.update(kw)
     return f
@@ -31,7 +32,7 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(r["notes"], [])
 
     def test_first_frame_is_the_earliest_difference(self):
-        cand = facts(traces=["RUB_TRACE f=2 a", "RUB_TRACE f=5 c"], death=None, state=[(1, "aa"), (2, "cc")],
+        cand = facts(traces=["PLAY_TRACE f=2 a", "PLAY_TRACE f=5 c"], death=None, state=[(1, "aa"), (2, "cc")],
                      shots={"shot-100-backbuffer.png": "y"})
         r = gate.compare(facts(), cand, {"shots": [100]})
         self.assertEqual(r["status"], "DIFF")
@@ -212,14 +213,14 @@ class ExpectTest(unittest.TestCase):
         for bad in ("PLAY done", [""], [123]):
             cfg = {"gate": {"games": {"m": {**base_game, "routes": {"r": {"tier": "fast", "frames": 10, "expect": bad}}}}}}
             with self.assertRaises(SystemExit):
-                gate.load_registry(cfg)
+                gate.validate_registry(cfg["gate"]["games"])
         no_traces = {"gate": {"games": {"m": {"port": "p", "traces": [],
                                               "routes": {"r": {"tier": "fast", "frames": 10, "expect": ["PLAY done"]}}}}}}
         with self.assertRaises(SystemExit):
-            gate.load_registry(no_traces)
+            gate.validate_registry(no_traces["gate"]["games"])
         valid = {"gate": {"games": {"m": {**base_game, "routes": {"r": {"tier": "fast", "frames": 10,
                                                                         "expect": ["PLAY done"]}}}}}}
-        reg = gate.load_registry(valid)
+        reg = gate.validate_registry(valid["gate"]["games"])
         self.assertEqual(reg["m"]["routes"]["r"]["expect"], ["PLAY done"])
 
     def test_missing_expected_lists_each_absent_substring(self):
@@ -249,14 +250,14 @@ class CollectTest(unittest.TestCase):
             (out / "work" / "run").mkdir(parents=True)
             (out / "work" / "render").mkdir()
             (out / "work" / "run" / "radical.log").write_text(
-                "I Debug    RUB_TRACE f=2 boss hp=3\nE managed  exception in X.Start: System.NullReferenceException\n"
-                "I Debug    RUB_TRACE f=5 boss dead=True\nI Debug    other\n", encoding="utf-8")
+                "I Debug    PLAY_TRACE f=2 boss hp=3\nE managed  exception in X.Start: System.NullReferenceException\n"
+                "I Debug    PLAY_TRACE f=5 boss dead=True\nI Debug    other\n", encoding="utf-8")
             (out / "work" / "state.tsv").write_text("STATE f=1 h=00ff n=10\nSTATE f=2 h=0a0b n=11\n", encoding="utf-8")
             (out / "work" / "render" / "shot-100-backbuffer.png").write_bytes(b"png")
-            f = gate.collect(out, {"traces": ["RUB_TRACE "], "death_prefix": "RUB_TRACE", "route": {}})
+            f = gate.collect(out, {"traces": ["PLAY_TRACE "], "death_prefix": "PLAY_TRACE", "route": {}})
             self.assertEqual(f["exceptions"], 1)
             self.assertEqual(f["death"], 5)
-            self.assertEqual(f["traces"][0], "RUB_TRACE f=2 boss hp=3")
+            self.assertEqual(f["traces"][0], "PLAY_TRACE f=2 boss hp=3")
             self.assertEqual(f["state"], [(1, "00ff"), (2, "0a0b")])
             self.assertEqual(list(f["shots"]), ["shot-100-backbuffer.png"])
             self.assertEqual((f["frames_done"], f["quit"]), (None, False))  # no icall report
@@ -294,19 +295,55 @@ class StageTest(unittest.TestCase):
 
 
 class RegistryTest(unittest.TestCase):
-    def test_every_route_has_frames_and_a_tier(self):
-        reg = json.loads((Path(gate.HERE) / "games.json").read_text(encoding="utf-8"))["games"]
-        for g, e in reg.items():
-            self.assertIn(e["runtime"]["kind"], ("dn2cpp", "prebuilt"), g)
-            for name, r in e["routes"].items():
-                self.assertGreater(r["frames"], 0, name)
-                self.assertTrue(set(r["tier"].split()) <= {"smoke", "fast", "full"}, name)
-                self.assertTrue(r["tier"].split(), name)
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.port = root / "demo-radical"
+        self.port.mkdir()
+        checkout = patch.object(gate, "main_checkout", return_value=root / "radical")
+        checkout.start()
+        self.addCleanup(checkout.stop)
+        gate.git(self.port, "init")
+        self.commit()
 
-    def test_local_entries_merge_over_the_tracked_ones(self):
-        reg = gate.load_registry({"gate": {"games": {"private": {"port": "p", "routes": {}}}}})
-        self.assertIn("private", reg)
-        self.assertIn("rubinite", reg)
+    def commit(self, manifest=None):
+        if manifest is not None:
+            (self.port / "gate.json").write_text(json.dumps(manifest), encoding="utf-8")
+            gate.git(self.port, "add", "gate.json")
+        gate.git(self.port, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                 "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture")
+        return gate.git(self.port, "rev-parse", "HEAD")
+
+    def test_sibling_discovery_and_pinned_manifest_ignore_dirty_files(self):
+        rev = self.commit({"routes": {"level": {"frames": 10, "tier": "full"}}})
+        self.commit({"routes": {"next": {"frames": 20, "tier": "fast"}}})
+        (self.port / "gate.json").unlink()
+        self.assertIn("next", gate.load_registry({})["demo"]["routes"])
+        entry = gate.load_registry({}, port_refs={"demo": rev})["demo"]
+        self.assertEqual(entry["port_commit"], rev)
+        self.assertEqual(entry["port"], "demo-radical")
+        self.assertEqual(entry["routes"]["level"]["frames"], 10)
+
+    def test_local_checkout_and_private_fallback_yield_to_published_routes(self):
+        self.port = self.port.rename(self.port.parent / "elsewhere")
+        local = {"game_install": {"path": "dir"}, "routes": {"old": {"frames": 1, "tier": "fast"}}}
+        cfg = {"gate": {"ports": {"demo": str(self.port)}, "games": {"demo": local}}}
+        self.assertIn("old", gate.load_registry(cfg)["demo"]["routes"])
+        self.commit({"routes": {"new": {"frames": 2, "tier": "fast"}}})
+        entry = gate.load_registry(cfg)["demo"]
+        self.assertEqual(list(entry["routes"]), ["new"])
+        self.assertEqual(entry["game_install"], local["game_install"])
+
+    def test_missing_and_invalid_manifests(self):
+        self.assertEqual(gate.load_registry({}), {})
+        with self.assertRaisesRegex(SystemExit, "no gate.json"):
+            gate.load_registry({}, games=["demo"])
+        for manifest in ({}, {"routes": {"r": {"frames": 0, "tier": "fast"}}},
+                         {"routes": {"r": {"frames": 1, "tier": "wrong"}}}):
+            self.commit(manifest)
+            with self.assertRaises(SystemExit):
+                gate.load_registry({})
 
 
 if __name__ == "__main__":

@@ -77,24 +77,16 @@ python -I tools/gate/batch.py --status                         # check before me
 | `fast` | Short gameplay/check routes per registered game. |
 | `full` | Tool tests, all Vita checks, and all full-length routes across registered games. |
 
-## SUPERHOT combat replay
+## Adding a game
 
-Set `SUPERHOT_GAME` to the installed game directory to include SUPERHOT in the default gate and integration batches. Without it, `--list` shows how to opt in and `--games superhot` fails with a setup hint. Other games need no SUPERHOT checkout, installation, PhysX build or Pillow.
+Commit `gate.json` at the port root. The gate discovers sibling checkouts named `<game>-radical` beside Radical's main checkout. Set `gate.ports.<game>` for another checkout location. Keep only trusted ports here because the gate runs their build commands and route checks.
 
-Use [superhot-radical](https://github.com/xob0t/superhot-radical) beside Radical or set `gate.ports.superhot`. The port's PC build prerequisites and Pillow are required for this route. The gate runs `port.py build` against the selected install to produce the offline dn2cpp package and Unity 2020 schemas. The port checks the game against its pack and the host checks the DLL against the package manifest.
+The manifest comes from the same commit as the build (HEAD by default). Use `--list` to inspect registered routes or `--games mygame --port-ref mygame=<ref> --list` for a particular revision. Discovery skips ports without manifests. Explicit selection requires a manifest or a private definition. Integration batches stop if a previously checked port disappears.
 
-```sh
-python -I tools/gate/gate.py --games superhot --replay 3
-python -I tools/gate/gate.py --games superhot --routes first-room-replay
-```
-
-The 930-frame route runs at 30 Hz with Vita controls and post effects on PC. The port's `check_vita_replay.py --check` validates the three shots, three enemy deaths, playback and visible bodies and weapons. Each fresh run writes `check.log`. The gate also compares every state hash and 11 screenshots. This covers the first room only. It does not measure console performance.
-
-## Adding a game (`tools/gate/games.json` or local `gate.games`)
+Local `gate.games.<game>` settings override individual top-level fields. A complete private entry with `routes` serves as a fallback for ports without a manifest. Once the port publishes a manifest, the gate keeps the private install location and checkout settings and uses the port's routes and build commands.
 
 ```json
-"mygame": {
-  "port": "mygame-radical",
+{
   "game_install": {"pack": "recovered/game-pack.json"},
   "runtime": {
     "kind": "dn2cpp",
