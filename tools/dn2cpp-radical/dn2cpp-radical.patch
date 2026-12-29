@@ -2904,10 +2904,76 @@ index 4a60dae..4dba747 100644
  }
  
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs b/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs
-index a69ba55..8a0b6fb 100644
+index a69ba55..817eca0 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.Preservation.cs
-@@ -500,7 +500,11 @@ internal sealed partial class Compilation
+@@ -35,6 +35,10 @@ internal sealed partial class Compilation
+     private readonly HashSet<MethodInfo> _preserveOnlyBodies = new();
+     private readonly HashSet<ClassInfo> _preserveMintedInstances = new();
+     private int _instancePreserveDepth;
++    private int _completingMembersDepth;
++    private readonly Queue<ClassInfo> _deferredPreservationAfterShape = new();
++    private readonly HashSet<ClassInfo> _deferredPreservationAfterShapeSet = new();
++    private bool _drainingDeferredPreservation;
+     private bool _scanningBody, _scanningPreserveOnlyBody;
+ 
+     private bool MintingFromPreserve => _instancePreserveDepth > 0 || _scanningPreserveOnlyBody
+@@ -326,6 +330,39 @@ internal sealed partial class Compilation
+         NotePreservedType(type);
+     }
+ 
++    private void EnqueueDeferredPreservationAfterShape(ClassInfo cls)
++    {
++        if (!_preservationSeedingActive
++            || ContainsGenericVar(cls)
++            || !_preservePolicies.ContainsKey((cls.Module.Index, cls.Handle))
++            || _preserveMintedInstances.Contains(cls))
++            return;
++        if (_deferredPreservationAfterShapeSet.Add(cls))
++            _deferredPreservationAfterShape.Enqueue(cls);
++    }
++
++    private bool DrainDeferredPreservationAfterShape()
++    {
++        if (_drainingDeferredPreservation || _completingMembersDepth != 0
++            || _deferredPreservationAfterShape.Count == 0)
++            return false;
++        _drainingDeferredPreservation = true;
++        try
++        {
++            while (_deferredPreservationAfterShape.Count > 0)
++            {
++                var cls = _deferredPreservationAfterShape.Dequeue();
++                _deferredPreservationAfterShapeSet.Remove(cls);
++                ApplyPreservationAfterShape(cls);
++            }
++        }
++        finally
++        {
++            _drainingDeferredPreservation = false;
++        }
++        return true;
++    }
++
+     private void ApplyPreservationAfterShape(ClassInfo cls)
+     {
+         if (!_preservationSeedingActive
+@@ -333,6 +370,14 @@ internal sealed partial class Compilation
+             || !_preservePolicies.TryGetValue((cls.Module.Index, cls.Handle), out var policy)
+             || _preserveMintedInstances.Contains(cls))
+             return;
++        // Defer while any CompleteMembers frame is active so a preserved derived
++        // specialization never builds its vtable before an in-progress base finishes
++        // PopulateMethodImpls / BuildVtableForSpecialization.
++        if (_completingMembersDepth > 0)
++        {
++            EnqueueDeferredPreservationAfterShape(cls);
++            return;
++        }
+         if (cls.MembersReady)
+         {
+             ApplyPreservation(cls);
+@@ -500,7 +545,11 @@ internal sealed partial class Compilation
          var sig = method.Signature;
          NotePreservedType(sig.ReturnType);
          foreach (var type in sig.ParameterTypes) NotePreservedType(type);
@@ -2920,7 +2986,7 @@ index a69ba55..8a0b6fb 100644
          {
              // The listed row survives a library owner's unreached-row trim and selects no
              // invoker, so a reflective call throws.
-@@ -509,9 +513,12 @@ internal sealed partial class Compilation
+@@ -509,9 +558,12 @@ internal sealed partial class Compilation
              return;
          }
          ReachReflectedNetworkFrameworkImport(method);
@@ -2937,7 +3003,7 @@ index a69ba55..8a0b6fb 100644
          // Reflection enters a reflected slot through the slot, which reaches the runtime
          // override standing for it.
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs b/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
-index 75d3710..4db45af 100644
+index 75d3710..d251eb7 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.Reachability.cs
 @@ -4015,9 +4015,9 @@ internal sealed partial class Compilation
@@ -2989,6 +3055,143 @@ index 75d3710..4db45af 100644
          // Reaching happens during emit (after the initial scan), so drain the scan
          // queue now to pull in the transitive closure of the just-reached wrapper
          // members (e.g. Contains -> IndexOf -> EqualityComparer<T>); the emit fixpoint
+@@ -6103,6 +6103,7 @@ internal sealed partial class Compilation
+         if (spec.IntrinsicCppName is not null)
+         {
+             spec.MembersCompleted = true;
++            spec.VtableCompleted = true;
+             // Reference forms (Task<T> -> "Dn2CppTask*") stay reference types;
+             // the value forms (builder/awaiter) are structs embedded by value.
+             spec.IsValueType = !spec.IntrinsicCppName.EndsWith('*');
+@@ -6279,51 +6280,61 @@ internal sealed partial class Compilation
+             return;
+         spec.MembersCompleted = true;
+         _membersCompletedOrder.Add(spec);
+-        var module = spec.Module;
+-        var reader = module.Reader;
+-        var td = reader.GetTypeDefinition(spec.Handle);
+-        var ctx = spec.Context;
++        _completingMembersDepth++;
++        try
++        {
++            var module = spec.Module;
++            var reader = module.Reader;
++            var td = reader.GetTypeDefinition(spec.Handle);
++            var ctx = spec.Context;
+ 
+-        foreach (var mdh in td.GetMethods())
+-        {
+-            var md = reader.GetMethodDefinition(mdh);
+-            if (md.GetGenericParameters().Count > 0)
+-                continue; // generic method inside a generic type: not modeled;
+-                          // skip so closed BCL generics still load
+-            // No signature is decoded here — see MethodInfo.Signature. So completing a
+-            // specialization instantiates none of the generics its members merely NAME, and
+-            // a member whose signature names a deeper instantiation of its own declaring type
+-            // mints nothing at all until something asks that member for its signature. What
+-            // this loop must get right is Context: it is the whole of what the deferred decode
+-            // needs, and it is set right here, at construction.
+-            ModelCensus.MethodsSpec++;
+-            var mi = new MethodInfo
++            foreach (var mdh in td.GetMethods())
+             {
+-                DeclaringClass = spec,
+-                Name = reader.GetString(md.Name),
+-                Handle = mdh,
+-                Module = module,
+-                Attributes = md.Attributes,
+-                ImplAttributes = md.ImplAttributes,
+-                Rva = md.RelativeVirtualAddress,
+-                Context = ctx,
+-                PInvoke = ReadPInvoke(module, md),
+-            };
+-            spec.Methods.Add(mi);
+-            spec.MethodByTemplate[mdh] = mi;
+-        }
++                var md = reader.GetMethodDefinition(mdh);
++                if (md.GetGenericParameters().Count > 0)
++                    continue; // generic method inside a generic type: not modeled;
++                              // skip so closed BCL generics still load
++                // No signature is decoded here — see MethodInfo.Signature. So completing a
++                // specialization instantiates none of the generics its members merely NAME, and
++                // a member whose signature names a deeper instantiation of its own declaring type
++                // mints nothing at all until something asks that member for its signature. What
++                // this loop must get right is Context: it is the whole of what the deferred decode
++                // needs, and it is set right here, at construction.
++                ModelCensus.MethodsSpec++;
++                var mi = new MethodInfo
++                {
++                    DeclaringClass = spec,
++                    Name = reader.GetString(md.Name),
++                    Handle = mdh,
++                    Module = module,
++                    Attributes = md.Attributes,
++                    ImplAttributes = md.ImplAttributes,
++                    Rva = md.RelativeVirtualAddress,
++                    Context = ctx,
++                    PInvoke = ReadPInvoke(module, md),
++                };
++                spec.Methods.Add(mi);
++                spec.MethodByTemplate[mdh] = mi;
++            }
+ 
+-        PopulateMethodImpls(spec, td, module, ctx);
++            PopulateMethodImpls(spec, td, module, ctx);
+ 
+-        BuildVtableForSpecialization(spec);
++            BuildVtableForSpecialization(spec);
+ 
+-        // The canonical link, if one was made, was made before this class had a vtable to
+-        // compare. This is the first moment it can be checked — so check it here rather
+-        // than force every specialization to decode just to be compared.
+-        VerifyCanonicalLink(spec);
+-        if (_preservationSeedingActive)
+-            ApplyPreservation(spec);
+-        NoteSharedClassMembers(spec);
++            // The canonical link, if one was made, was made before this class had a vtable to
++            // compare. This is the first moment it can be checked — so check it here rather
++            // than force every specialization to decode just to be compared.
++            VerifyCanonicalLink(spec);
++            if (_preservationSeedingActive)
++                EnqueueDeferredPreservationAfterShape(spec);
++            NoteSharedClassMembers(spec);
++        }
++        finally
++        {
++            _completingMembersDepth--;
++        }
++        if (_completingMembersDepth == 0)
++            DrainDeferredPreservationAfterShape();
+     }
+ 
+     private void BuildVtableForSpecialization(ClassInfo spec)
+@@ -6333,6 +6344,7 @@ internal sealed partial class Compilation
+             int slot = 0;
+             foreach (var m in spec.Methods)
+                 m.VtableSlot = slot++;
++            spec.VtableCompleted = true;
+             return;
+         }
+ 
+@@ -6344,6 +6356,10 @@ internal sealed partial class Compilation
+             // one place a pull recurses, and it recurses along the inheritance chain, which
+             // is finite and shallow — not along the signature graph, which is neither.
+             EnsureCompleted(spec.BaseClass);
++            if (!spec.BaseClass.VtableCompleted)
++                throw new InvalidOperationException(
++                    $"Cannot build vtable for {spec.FullName}: base class {spec.BaseClass.FullName} "
++                    + "has not completed its vtable.");
+             owners.AddRange(spec.BaseClass.SlotOwners);
+             impls.AddRange(spec.BaseClass.Vtable);
+         }
+@@ -6351,6 +6367,7 @@ internal sealed partial class Compilation
+         AssignClassVirtualSlots(spec, owners, impls);
+         spec.SlotOwners = owners;
+         spec.Vtable = impls;
++        spec.VtableCompleted = true;
+     }
+ 
+     private static void AssignClassVirtualSlots(ClassInfo cls, List<MethodInfo> owners, List<MethodInfo?> impls)
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.ReflectionMetadata.cs b/src/Dn2Cpp.Transpiler/Compilation.ReflectionMetadata.cs
 index 801d4f6..008de24 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.ReflectionMetadata.cs
@@ -3011,10 +3214,32 @@ index 801d4f6..008de24 100644
      }
  
      internal bool UsesNativeReflectionMetadata(string definitionName)
+diff --git a/src/Dn2Cpp.Transpiler/Compilation.ReflectionTargets.cs b/src/Dn2Cpp.Transpiler/Compilation.ReflectionTargets.cs
+index b196aa8..95ce4df 100644
+--- a/src/Dn2Cpp.Transpiler/Compilation.ReflectionTargets.cs
++++ b/src/Dn2Cpp.Transpiler/Compilation.ReflectionTargets.cs
+@@ -2764,7 +2764,7 @@ internal sealed partial class Compilation
+             IsValueType = baseName is "System.ValueType" or "System.Enum", IsEnum = baseName == "System.Enum",
+             IsAbstract = (td.Attributes & TypeAttributes.Abstract) != 0, IsSealed = (td.Attributes & TypeAttributes.Sealed) != 0,
+             GenericArity = tuple.Length, Context = new GenericContext(tuple, Array.Empty<TypeDesc>()),
+-            ShapeCompleted = true, MembersCompleted = true,
++            ShapeCompleted = true, MembersCompleted = true, VtableCompleted = true,
+             IsInterface = (td.Attributes & TypeAttributes.Interface) != 0,
+         };
+         _reflectionMetadataViews.Add(owner);
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs b/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs
-index 1fb1beb..2d754c3 100644
+index 1fb1beb..00ecb1c 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.Resolve.cs
+@@ -69,7 +69,7 @@ internal sealed partial class Compilation
+         _runtimeObjectFunctionOwner ??= new ClassInfo
+         {
+             Namespace = "System", Name = "Object", Module = AppModule, Handle = default,
+-            IntrinsicCppName = "Dn2CppObject",
++            IntrinsicCppName = "Dn2CppObject", VtableCompleted = true,
+         };
+         var signature = new MethodSignature<TypeDesc>(header,
+             TypeDesc.MakePrimitive(name == "ToString" ? PrimitiveTypeCode.String
 @@ -1479,6 +1479,20 @@ internal sealed partial class Compilation
                  IsStatic = true,
              };
@@ -3049,7 +3274,7 @@ index f29f4a0..0e08189 100644
          "dn2cpp_alloc_type_associated(", // RuntimeHelpers.AllocateTypeAssociatedMemory
          "dn2cpp_newarr_",           // every array-allocation variant (i4/ref/n, _t, _atomic_t)
 diff --git a/src/Dn2Cpp.Transpiler/Compilation.cs b/src/Dn2Cpp.Transpiler/Compilation.cs
-index c3aece2..b788165 100644
+index c3aece2..03db043 100644
 --- a/src/Dn2Cpp.Transpiler/Compilation.cs
 +++ b/src/Dn2Cpp.Transpiler/Compilation.cs
 @@ -552,6 +552,7 @@ internal sealed partial class Compilation
@@ -3060,7 +3285,17 @@ index c3aece2..b788165 100644
          _reflectionRoots = (options.ReflectionRoots ?? Array.Empty<string>()).Distinct(StringComparer.Ordinal)
              .Select(text => (text, Dn2Cpp.ReflectionTypeName.Parse(text)
                  ?? throw new NotSupportedException("--reflection-root: invalid CLR type name " + text))).ToArray();
-@@ -1364,6 +1365,8 @@ internal sealed partial class Compilation
+@@ -645,7 +646,8 @@ internal sealed partial class Compilation
+ 
+     /// <summary>Every <c>--cut</c> spec must name a loaded type with a method of
+     /// that name — a typo silently becoming a no-op cut is a footgun. Runs after
+-    /// Build() Pass 2 (member lists populated), before reachability consumes the
++    /// BuildVtables() (so non-generic base vtables exist before any cut spec can
++    /// complete a specialization's members), before reachability consumes the
+     /// cut set.</summary>
+     private void ValidateCutMethods()
+     {
+@@ -1364,6 +1366,8 @@ internal sealed partial class Compilation
              VisitNamedInterfaces(argument, visit);
      }
  
@@ -3069,7 +3304,7 @@ index c3aece2..b788165 100644
      /// <summary>Materializes the reflection keep-set. Called by the emitter immediately
      /// before <c>EmitTypeInfos</c>, after <c>ComputeEmitted</c>'s delegate-invoker pass
      /// has finalized <see cref="ReferencedTypes"/> for Conservative. Selected delegate
-@@ -1396,6 +1399,8 @@ internal sealed partial class Compilation
+@@ -1396,6 +1400,8 @@ internal sealed partial class Compilation
              else if (conservative && (cls.Module == AppModule
                  || ReferencedTypes.Contains(cls) && !_identityOnlyReferences.Contains(cls)))
                  keep.Add(cls);
@@ -3078,7 +3313,74 @@ index c3aece2..b788165 100644
              // The escape hatch. rootsHit records the ROOT that matched, not the class, because
              // that is what the typo check below is asking about.
              foreach (var root in _reflectionRoots)
-@@ -3712,7 +3717,7 @@ internal sealed partial class Compilation
+@@ -2684,43 +2690,39 @@ internal sealed partial class Compilation
+ 
+     private void BuildDispatchAndReachability()
+     {
+-        // --cut specs validate against the Pass-2 member lists (a spec resolving
+-        // to nothing is a hard error), before reachability — the first consumer
+-        // of the cut set — runs.
+-        ValidateCutMethods();
+-
+         DiscoverPreservationPolicies();
+ 
+-        // Pass 2.5: populate MethodImpls for all non-generic classes. Interfaces
+-        // included: an interface carries .override rows when it explicitly implements
+-        // a base interface's static abstract member — the only way C# admits it as a
+-        // static-abstract-constrained type argument — and ResolveStaticVirtualImpl
+-        // probes that map. (Specializations already populate via CompleteMembers.)
+-        foreach (var cls in Classes.ToList())
++        // Pass 3: vtables (bases first, populating non-generic class MethodImpls
++        // after their bases are completed), then non-generic interface MethodImpls
++        // and slots in declaration order.
++        BuildVtables();
++        // Non-generic interfaces only. A closed generic interface populates its
++        // MethodImpls and numbers its own slots when its members are decoded
++        // (CompleteMembers / BuildVtableForSpecialization's IsInterface arm), so
++        // this pass has nothing to do for one — at this point in the build it has
++        // not been completed and its method list is empty. An interface carries
++        // .override rows when it explicitly implements a base interface's static
++        // abstract member — the only way C# admits it as a static-abstract-constrained
++        // type argument — and ResolveStaticVirtualImpl probes that map. Snapshot
++        // via ToList() because PopulateMethodImpls can instantiate closed generic
++        // base interfaces and append them to Classes.
++        foreach (var cls in Classes.Where(c => c.IsInterface && c.GenericArity == 0).ToList())
+         {
+-            if (cls.IsEnum || cls.GenericArity > 0)
+-                continue;
+             var td = cls.Module.Reader.GetTypeDefinition(cls.Handle);
+             PopulateMethodImpls(cls, td, cls.Module, GenericContext.Empty);
+-        }
+-
+-        // Pass 3: vtables (bases first), then interface slots in
+-        // declaration order.
+-        BuildVtables();
+-        // Non-generic interfaces only. A closed generic interface numbers its own slots
+-        // when its members are decoded (BuildVtableForSpecialization's IsInterface arm),
+-        // so this pass has nothing to do for one — at this point in the build it
+-        // has not been completed and its method list is empty. Saying so is not a tidy-up:
+-        // reading .Methods on a specialization decodes it, decoding instantiates the
+-        // generics its signatures name, and those are appended to Classes — which is the
+-        // very list being walked.
+-        foreach (var cls in Classes.Where(c => c.IsInterface && c.GenericArity == 0))
+-        {
+             int slot = 0;
+             foreach (var m in cls.Methods)
+                 m.VtableSlot = slot++;
++            cls.VtableCompleted = true;
+         }
+ 
++        // --cut specs validate against the loaded member lists (a spec resolving
++        // to nothing is a hard error), after BuildVtables() so a spec matching a
++        // Pass-2-instantiated specialization never completes its members before
++        // non-generic base vtables exist, and before reachability consumes the
++        // cut set.
++        ValidateCutMethods();
++
+         int epToken = AppModule.PE.PEHeaders.CorHeader!.EntryPointTokenOrRelativeVirtualAddress;
+         if (epToken != 0)
+         {
+@@ -3712,7 +3714,7 @@ internal sealed partial class Compilation
                  return false;
              var itf = Instantiate(cands[0].Item1, cands[0].Item2, new[] { element });
              EnsureCompleted(itf);
@@ -3087,7 +3389,7 @@ index c3aece2..b788165 100644
              itfs.Add(itf);
          }
          ArrayGenericItfRowElements[key] = itfs;
-@@ -3769,7 +3774,7 @@ internal sealed partial class Compilation
+@@ -3769,7 +3771,7 @@ internal sealed partial class Compilation
                  continue;
              result.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3096,7 +3398,7 @@ index c3aece2..b788165 100644
          }
          return result;
      }
-@@ -3908,7 +3913,7 @@ internal sealed partial class Compilation
+@@ -3908,7 +3910,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3105,7 +3407,7 @@ index c3aece2..b788165 100644
          }
          StringInterfaces = new StringInterfaceInfo(strCls, dispatches);
          // The enumeration triple over char: GetEnumerator/get_Current/MoveNext are
-@@ -3983,7 +3988,7 @@ internal sealed partial class Compilation
+@@ -3983,7 +3985,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3114,7 +3416,7 @@ index c3aece2..b788165 100644
          }
          EnumInterfaces = new EnumInterfaceInfo(enCls, dispatches);
          // Join System.Enum into the used-virtual cross product (interface slots only —
-@@ -5324,7 +5329,7 @@ internal sealed partial class Compilation
+@@ -5324,7 +5326,7 @@ internal sealed partial class Compilation
                  continue;
              dispatches.Add(new ArrayItfDispatch(itf, methods));
              // The closed interface type-info must be emitted for the entry's `&ti` to link.
@@ -3123,7 +3425,7 @@ index c3aece2..b788165 100644
          }
          MdArrayInterfaces = new MdArrayItfInfo(cls, ctor, dispatches);
          // Wiring happens during body compilation; drain now so the emit fixpoint
-@@ -5416,7 +5421,7 @@ internal sealed partial class Compilation
+@@ -5416,7 +5418,7 @@ internal sealed partial class Compilation
              itfs.Add(cls);
          }
          foreach (var itf in itfs)
@@ -3131,6 +3433,65 @@ index c3aece2..b788165 100644
 +            NoteTypeIdentityClosure(TypeDesc.MakeClass(itf), keepSeed: false);
          ArrayNongenericInterfaces = itfs;
          return true;
+     }
+@@ -6363,6 +6365,8 @@ internal sealed partial class Compilation
+                 progress = true;
+             if (ActivateConditionalPreservationPolicies())
+                 progress = true;
++            if (DrainDeferredPreservationAfterShape())
++                progress = true;
+             if (RetainPendingMediumTypes())
+                 progress = true;
+         }
+@@ -7526,16 +7530,32 @@ internal sealed partial class Compilation
+                 // builders) so the completed spec's real layout is used.
+                 if (cls.BaseClass.GenericArity > 0)
+                     EnsureCompleted(cls.BaseClass);
++                if (!cls.BaseClass.VtableCompleted)
++                    throw new InvalidOperationException(
++                        $"Cannot build vtable for {cls.FullName}: base class {cls.BaseClass.FullName} "
++                        + "has not completed its vtable.");
+                 owners.AddRange(cls.BaseClass.SlotOwners);
+                 impls.AddRange(cls.BaseClass.Vtable);
+             }
+ 
++            // Populate MethodImpls (.override rows) here rather than before BuildVtables():
++            // a covariant-return or explicit override targeting a closed generic base
++            // (e.g. DogLeaf : GenBase<int> : NonGenRoot) resolves that base via
++            // EnsureCompleted, which requires every non-generic ancestor and cls.BaseClass
++            // to have already completed its vtable.
++            if (!cls.IsEnum)
++            {
++                var td = cls.Module.Reader.GetTypeDefinition(cls.Handle);
++                PopulateMethodImpls(cls, td, cls.Module, GenericContext.Empty);
++            }
++
+             AssignClassVirtualSlots(cls, owners, impls);
+ 
+             slotOwners[cls] = owners;
+             cls.SlotOwners = owners;
+             cls.Vtable.Clear();
+             cls.Vtable.AddRange(impls);
++            cls.VtableCompleted = true;
+         }
+     }
+ 
+@@ -7547,11 +7567,15 @@ internal sealed partial class Compilation
+         {
+             if (!visited.Add(c))
+                 return;
++            // Shape generic bases instantiated in Pass 2 so their BaseClass chain
++            // (which may reach a non-generic ancestor) is ordered before derived types.
++            if (c.GenericArity > 0 && !c.ShapeCompleted)
++                CompleteShape(c);
+             if (c.BaseClass is not null)
+                 Visit(c.BaseClass);
+             result.Add(c);
+         }
+-        foreach (var c in Classes)
++        foreach (var c in Classes.ToList())
+             Visit(c);
+         return result;
      }
 diff --git a/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs b/src/Dn2Cpp.Transpiler/CoreIntrinsics.cs
 index 3c13751..d40e505 100644
@@ -4493,6 +4854,25 @@ index 82d8105..cc018f9 100644
                  break;
              }
  
+diff --git a/src/Dn2Cpp.Transpiler/Model.cs b/src/Dn2Cpp.Transpiler/Model.cs
+index 74597df..effcc63 100644
+--- a/src/Dn2Cpp.Transpiler/Model.cs
++++ b/src/Dn2Cpp.Transpiler/Model.cs
+@@ -1184,6 +1184,14 @@ internal sealed class ClassInfo
+     public bool ShapeCompleted;
+     public bool MembersCompleted;
+ 
++    /// <summary>True once this class's vtable/slot-owner layout (or interface slot numbering,
++    /// or intrinsic/metadata-view shell) has been finalized. Distinct from
++    /// <see cref="MembersCompleted"/>, which is raised at entry to
++    /// <see cref="Compilation.CompleteMembers"/> before <c>PopulateMethodImpls</c> and
++    /// <c>BuildVtableForSpecialization</c> run: a derived class must never inherit from a
++    /// base whose <see cref="VtableCompleted"/> is still false.</summary>
++    internal bool VtableCompleted { get; set; }
++
+     /// <summary>True when this class's shape tier — base link and interface list among
+     /// it — is final: the class is non-generic (wired once at load, before any
+     /// reachability question is asked) or its <see cref="ShapeCompleted"/> pass ran.
 diff --git a/src/Dn2Cpp.Transpiler/RawAssemblyTypeResolver.cs b/src/Dn2Cpp.Transpiler/RawAssemblyTypeResolver.cs
 index 7c1de4a..fba7a4c 100644
 --- a/src/Dn2Cpp.Transpiler/RawAssemblyTypeResolver.cs

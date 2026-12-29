@@ -777,6 +777,42 @@ int main(int argc, char** argv) {
         std::printf("Assembly.GetType forwarder & scoping checks OK\n");
     }
 
+    // 8f. Re-entrant CompleteMembers vtable regression (preserved derived generic specialization
+    //     queued in _pendingSpecializations while base generic class is completing members/vtable).
+    {
+        const MethodInfo* rv_probe =
+            il2cpp::il2cpp_class_get_method_from_name(game_cls, "ReentrantVtableProbe", 0);
+        CHECK(rv_probe != nullptr, "found ReentrantVtableProbe");
+        exc = nullptr;
+        Il2CppObject* rv_box = il2cpp::il2cpp_runtime_invoke(rv_probe, nullptr, nullptr, &exc);
+        if (exc != nullptr) {
+            char rv_buf[512] = {0};
+            il2cpp::il2cpp_format_exception(exc, rv_buf, sizeof(rv_buf));
+            std::fprintf(stderr, "ReentrantVtableProbe threw: %s\n", rv_buf);
+        }
+        CHECK(exc == nullptr && rv_box != nullptr, "ReentrantVtableProbe threw no exception");
+        int32_t rv_rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(rv_box));
+        if (rv_rc != 0) std::fprintf(stderr, "ReentrantVtableProbe failed at check code %d\n", rv_rc);
+        CHECK(rv_rc == 0, "ReentrantVtableProbe returned 0");
+
+        Il2CppClass* cov_cls = find_class_any("RadicalCovariantTest", "CovProbe");
+        CHECK(cov_cls != nullptr, "found RadicalCovariantTest.CovProbe");
+        const MethodInfo* cov_run = il2cpp::il2cpp_class_get_method_from_name(cov_cls, "Run", 0);
+        CHECK(cov_run != nullptr, "found CovProbe.Run");
+        exc = nullptr;
+        Il2CppObject* cov_box = il2cpp::il2cpp_runtime_invoke(cov_run, nullptr, nullptr, &exc);
+        if (exc != nullptr) {
+            char cov_buf[512] = {0};
+            il2cpp::il2cpp_format_exception(exc, cov_buf, sizeof(cov_buf));
+            std::fprintf(stderr, "CovProbe.Run threw: %s\n", cov_buf);
+        }
+        CHECK(exc == nullptr && cov_box != nullptr, "CovProbe.Run threw no exception");
+        int32_t cov_rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(cov_box));
+        if (cov_rc != 0) std::fprintf(stderr, "CovProbe.Run failed at check code %d\n", cov_rc);
+        CHECK(cov_rc == 0, "CovProbe.Run returned 0");
+        std::printf("Reentrant + covariant-override vtable regression checks OK\n");
+    }
+
     // 9. Static fields and [ThreadStatic] fields via il2cpp_field_static_get_value.
     FieldInfo* seed_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticSeed");
     FieldInfo* tag_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticTag");
