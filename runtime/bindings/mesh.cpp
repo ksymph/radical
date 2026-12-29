@@ -860,6 +860,78 @@ RADICAL_ICALL("UnityEngine.Mesh::SetIndicesImpl(System.Int32,UnityEngine.MeshTop
     mesh_set_indices(managed::cached_ptr(self), submesh, topology, index_format, indices, start, count, calc_bounds, base_vertex);
 }
 
+// Unity 2018/2019.x legacy icalls (millions of calls a frame): the managed wrappers pass the vertex
+// channel type (not VertexAttributeFormat) and infer the index format from the array's element type.
+// Everything else matches the newer entry points, so the old names forward to them.
+namespace {
+
+// InternalVertexChannelType.Float 0 -> Float32; .Color 2 -> UNorm8 for Color32[] (and the default when
+// no array is given, as Unity's old GetColors returns Color32[]), Float32 for a Color[].
+int32_t legacy_vertex_format(int32_t channel_type, Il2CppArray* values) {
+    if (channel_type != 2) return channel_type;  // Float, or Unity passing a raw format through
+    if (!values) return int32_t(gfx::AttribFormat::UNorm8);
+    Il2CppClass* cls = values ? il2cpp::il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(values)) : nullptr;
+    Il2CppClass* elem = cls ? il2cpp::il2cpp_class_get_element_class(cls) : nullptr;
+    return (elem && managed::class_full_name(elem) == "UnityEngine.Color")
+               ? int32_t(gfx::AttribFormat::Float32)
+               : int32_t(gfx::AttribFormat::UNorm8);
+}
+
+// The Color channel is always four components. Unity 2018's Color32 wrappers (set_colors32, GetColors)
+// pass dim=1 because a Color32 is one element to them, while Color[] wrappers pass 4; the native side
+// has to expand the Color32 form or the mesh gets only its red channel (and alpha 0, so it draws black).
+int32_t legacy_vertex_dim(int32_t channel_type, int32_t dim) { return channel_type == 2 ? 4 : dim; }
+
+int32_t legacy_index_format(Il2CppArray* indices) {
+    Il2CppClass* cls =
+        indices ? il2cpp::il2cpp_object_get_class(reinterpret_cast<Il2CppObject*>(indices)) : nullptr;
+    Il2CppClass* elem = cls ? il2cpp::il2cpp_class_get_element_class(cls) : nullptr;
+    const std::string n = elem ? managed::class_full_name(elem) : std::string();
+    return (n == "System.Int32" || n == "System.UInt32") ? 1 : 0;  // IndexFormat.UInt32
+}
+
+}  // namespace
+
+RADICAL_ICALL("UnityEngine.Mesh::SetArrayForChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Mesh/InternalVertexChannelType,System.Int32,System.Array,System.Int32)",
+              void, mesh_set_array_for_channel_2018,
+              (Il2CppObject* self, int32_t channel, int32_t channel_type, int32_t dim, Il2CppArray* values,
+               int32_t array_size)) {
+    mesh_set_array_for_channel(managed::cached_ptr(self), channel, legacy_vertex_format(channel_type, values),
+                               legacy_vertex_dim(channel_type, dim), values, array_size, 0, array_size, 0);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::SetIndicesImpl(System.Int32,UnityEngine.MeshTopology,System.Array,System.Int32,System.Boolean,System.Int32)",
+              void, mesh_set_indices_2018,
+              (Il2CppObject* self, int32_t submesh, int32_t topology, Il2CppArray* indices, int32_t array_size,
+               bool calc_bounds, int32_t base_vertex)) {
+    const int32_t count = indices ? int32_t(il2cpp::il2cpp_array_length(indices)) : 0;
+    const int32_t n = array_size > 0 ? std::min(array_size, count) : count;
+    mesh_set_indices(managed::cached_ptr(self), submesh, topology, legacy_index_format(indices), indices, 0, n,
+                     calc_bounds, base_vertex);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetArrayFromChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Mesh/InternalVertexChannelType,System.Int32,System.Array)",
+              void, mesh_get_array_from_channel_2018,
+              (Il2CppObject* self, int32_t channel, int32_t channel_type, int32_t dim, Il2CppArray* out_arr)) {
+    mesh_get_array_from_channel(managed::cached_ptr(self), channel, legacy_vertex_format(channel_type, out_arr),
+                                legacy_vertex_dim(channel_type, dim), out_arr);
+}
+
+RADICAL_ICALL("UnityEngine.Mesh::GetAllocArrayFromChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Mesh/InternalVertexChannelType,System.Int32)",
+              Il2CppArray*, mesh_get_alloc_array_from_channel_2018,
+              (Il2CppObject* self, int32_t channel, int32_t channel_type, int32_t dim)) {
+    return mesh_get_alloc_array_from_channel(managed::cached_ptr(self), channel,
+                                             legacy_vertex_format(channel_type, nullptr),
+                                             legacy_vertex_dim(channel_type, dim));
+}
+
+RADICAL_DIRECT_CALL1("UnityEngine.Mesh::HasChannel(UnityEngine.Rendering.VertexAttribute)", bool,
+                     mesh_has_channel_direct, mesh_has_vertex_attribute, int32_t)
+RADICAL_ICALL("UnityEngine.Mesh::RecalculateNormalsImpl()", void, mesh_recalculate_normals_2018, (Il2CppObject* self)) {
+    mesh_recalculate_normals(managed::cached_ptr(self), 0);
+}
+
+
 RADICAL_DIRECT_VOID1("UnityEngine.Mesh::ClearImpl(System.Boolean)", mesh_clear_direct, mesh_clear, bool)
 RADICAL_DIRECT_VOID1("UnityEngine.Mesh::RecalculateBoundsImpl(UnityEngine.Rendering.MeshUpdateFlags)",
                      mesh_recalculate_bounds_direct, mesh_recalculate_bounds, int32_t)
