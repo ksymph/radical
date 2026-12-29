@@ -287,6 +287,7 @@ Snapshot g_cur;
 std::u16string g_input_string;
 std::vector<std::string> g_joystick_names;
 float g_frame_dt = 0;
+int g_frame_number = -1;
 
 // InputManager axes with their smoothed values.
 struct Axis {
@@ -643,11 +644,13 @@ void begin_frame(int frame, float dt) {
     g_input_string = g_text;
     g_text.clear();
     g_frame_dt = dt;
+    g_frame_number = frame;
     update_axes(dt, dx, dy);
     latch_touches(dt);
 }
 
 // --- queries ---------------------------------------------------------------------------------
+int frame_number() { return g_frame_number; }
 
 bool get_key(int code) { return valid(code) && g_cur.keys[size_t(code)]; }
 bool get_key_down(int code) { return valid(code) && g_cur.down[size_t(code)]; }
