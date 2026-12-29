@@ -100,19 +100,20 @@ bool decompress(uint32_t method, const uint8_t* src, size_t src_len, uint8_t* ds
 
 class EntryFile : public IFile {
 public:
-    EntryFile(std::shared_ptr<Bundle> b, uint64_t offset, uint64_t size)
-        : b_(std::move(b)), offset_(offset), size_(size) {}
+    EntryFile(std::shared_ptr<Bundle> b, uint64_t offset, uint64_t size, bool self_cached)
+        : b_(std::move(b)), offset_(offset), size_(size), self_cached_(self_cached) {}
     uint64_t size() const override { return size_; }
     bool read(uint64_t offset, void* dst, size_t len) override {
         if (offset > size_ || len > size_ - offset) return false;
         return b_->read_stream(offset_ + offset, dst, len);
     }
     bool concurrent_reads() const override { return true; }
-    bool self_cached() const override { return true; }
+    bool self_cached() const override { return self_cached_; }
 
 private:
     std::shared_ptr<Bundle> b_;
     uint64_t offset_, size_;
+    bool self_cached_;
 };
 
 // liblz4's block decoder intentionally does not reject a 0 match offset (it zero-fills 4 bytes
@@ -785,7 +786,27 @@ bool Bundle::read_stream(uint64_t offset, void* dst, size_t len) {
 }
 
 std::unique_ptr<IFile> Bundle::open_entry(const Entry& e) {
-    return std::unique_ptr<IFile>(new EntryFile(shared_from_this(), e.offset, e.size));
+    // Only entries backed by at least one compressed block enter Bundle::cache_lru_; purely
+    // uncompressed entries stream straight from file_->read(), so they must not bypass BlockCache.
+    bool has_compressed = false;
+    if (e.size > 0 && e.offset < stream_size_ && !blocks_.empty()) {
+        const uint64_t end_off = (e.size > stream_size_ - e.offset) ? stream_size_ : (e.offset + e.size);
+        size_t lo = 0, hi = blocks_.size();
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (blocks_[mid].stream_offset + blocks_[mid].uncompressed_size <= e.offset) lo = mid + 1;
+            else hi = mid;
+        }
+        for (size_t i = lo; i < blocks_.size() && blocks_[i].stream_offset < end_off; ++i) {
+            const Block& blk = blocks_[i];
+            if (blk.uncompressed_size == 0) continue;
+            if ((blk.flags & kCompressionMask) != 0) {
+                has_compressed = true;
+                break;
+            }
+        }
+    }
+    return std::unique_ptr<IFile>(new EntryFile(shared_from_this(), e.offset, e.size, has_compressed));
 }
 
 bool Bundle::compute_uncompressed_crc32(uint32_t& out_crc) {

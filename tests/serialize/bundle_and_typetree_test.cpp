@@ -1673,6 +1673,8 @@ void test_large_uncompressed_and_mixed_unityfs_bundle() {
 
             auto entry = bundle->open_entry(*bundle->find_entry("CAB-large/huge.resS"));
             expect(entry != nullptr && entry->size() == kLargeSize, "80 MiB bundle entry opened");
+            expect(entry != nullptr && !entry->self_cached(),
+                   "80 MiB uncompressed bundle entry reports self_cached() == false");
 
             const uint64_t offsets[] = {0, (40u << 20) + 123, uint64_t(kLargeSize) - 4096};
             std::vector<uint8_t> buf(4096);
@@ -1753,8 +1755,10 @@ void test_large_uncompressed_and_mixed_unityfs_bundle() {
         info.u32(static_cast<uint32_t>(b0.size())); info.u32(static_cast<uint32_t>(c0.size())); info.u16(2);  // LZ4
         info.u32(static_cast<uint32_t>(b1.size())); info.u32(static_cast<uint32_t>(b1.size())); info.u16(0);  // Raw
         info.u32(static_cast<uint32_t>(b2.size())); info.u32(static_cast<uint32_t>(c2.size())); info.u16(2);  // LZ4
-        info.i32(1);
+        info.i32(3);
         info.u64(0); info.u64(expected.size()); info.u32(0); info.cstr("CAB-mixed/all.bin");
+        info.u64(0); info.u64(b0.size()); info.u32(0); info.cstr("CAB-mixed/lz4_only.bin");
+        info.u64(b0.size()); info.u64(b1.size()); info.u32(0); info.cstr("CAB-mixed/raw_only.bin");
 
         std::vector<uint8_t> packed_info = lz4_compress_block(info.buf.data(), info.buf.size());
         ByteWriter out(true);
@@ -1780,6 +1784,16 @@ void test_large_uncompressed_and_mixed_unityfs_bundle() {
         auto bundle = Bundle::open(std::make_shared<MemoryFile>(out.buf), &err);
         expect(bundle != nullptr, "mixed LZ4+uncompressed+LZ4 bundle opens cleanly (" + err + ")");
         if (bundle) {
+            auto all_entry = bundle->open_entry(*bundle->find_entry("CAB-mixed/all.bin"));
+            auto lz4_entry = bundle->open_entry(*bundle->find_entry("CAB-mixed/lz4_only.bin"));
+            auto raw_entry = bundle->open_entry(*bundle->find_entry("CAB-mixed/raw_only.bin"));
+            expect(all_entry != nullptr && all_entry->self_cached(),
+                   "mixed bundle entry spanning LZ4+uncompressed reports self_cached() == true");
+            expect(lz4_entry != nullptr && lz4_entry->self_cached(),
+                   "LZ4-only entry reports self_cached() == true");
+            expect(raw_entry != nullptr && !raw_entry->self_cached(),
+                   "uncompressed-only entry in mixed bundle reports self_cached() == false");
+
             // Large budget enables both demand coalescing and speculative read-ahead.
             bundle->set_cache_budget(16u << 20);
 
@@ -1792,6 +1806,23 @@ void test_large_uncompressed_and_mixed_unityfs_bundle() {
                       "mixed bundle: compressed coalescing stopped before uncompressed neighbor (cached_blocks == 1)");
             expect_eq(bundle->cache_bytes(), kLz4Size,
                       "mixed bundle: cache_bytes equals only Block 0 LZ4 size");
+
+            // Mid-block cross-boundary read starting mid-Block 0 (non-zero `in`), spanning all of
+            // uncompressed Block 1, and ending mid-Block 2 (compressed -> uncompressed -> compressed).
+            const size_t mid_start = kLz4Size / 2 + 137u;
+            const size_t mid_end = kLz4Size + kRawSize + kLz4Size / 2 - 91u;
+            std::vector<uint8_t> mid_got(mid_end - mid_start);
+            expect(bundle->read_stream(mid_start, mid_got.data(), mid_got.size()) &&
+                       std::memcmp(mid_got.data(), expected.data() + mid_start, mid_got.size()) == 0,
+                   "mixed bundle mid-Block 0 -> all of Block 1 -> mid-Block 2 read matches byte-for-byte");
+
+            // Also exercise non-zero `in` starting mid-Block 1 (uncompressed) into mid-Block 2 (LZ4).
+            const size_t raw_mid_start = kLz4Size + 4096u + 73u;
+            const size_t raw_mid_len = (kRawSize - 4096u - 73u) + 12345u;
+            std::vector<uint8_t> raw_mid_got(raw_mid_len);
+            expect(bundle->read_stream(raw_mid_start, raw_mid_got.data(), raw_mid_got.size()) &&
+                       std::memcmp(raw_mid_got.data(), expected.data() + raw_mid_start, raw_mid_got.size()) == 0,
+                   "mixed bundle mid-Block 1 (uncompressed) -> mid-Block 2 (LZ4) read matches byte-for-byte");
 
             // Reading across all 3 blocks caches only Block 0 and Block 2 (never uncompressed Block 1).
             std::vector<uint8_t> got(expected.size());
@@ -1853,20 +1884,23 @@ void test_large_uncompressed_and_mixed_unityfs_bundle() {
         // 4c. Block running past EOF (compressed_size > f.size() - file_off) fails cleanly.
         err.clear();
         auto past_eof = make_raw_header_bundle({{80u << 20, 80u << 20, 0u}}, 64);
-        expect(Bundle::open(std::make_shared<MemoryFile>(past_eof), &err) == nullptr,
+        expect(Bundle::open(std::make_shared<MemoryFile>(past_eof), &err) == nullptr &&
+                   err == "blocks run past end of file",
                "uncompressed block extending past EOF rejected (" + err + ")");
 
         // 4d. Multi-block cumulative file_off + compressed_size > f.size() fails cleanly.
         err.clear();
         auto multi_past_eof = make_raw_header_bundle({{32u, 32u, 0u}, {32u, 32u, 0u}}, 48);
-        expect(Bundle::open(std::make_shared<MemoryFile>(multi_past_eof), &err) == nullptr,
+        expect(Bundle::open(std::make_shared<MemoryFile>(multi_past_eof), &err) == nullptr &&
+                   err == "blocks run past end of file",
                "cumulative blocks running past EOF rejected (" + err + ")");
 
         // 4e. kPaddingAtStart pushing data_at past EOF fails cleanly.
         err.clear();
         auto pad_past_eof = make_raw_header_bundle({{0u, 0u, 0u}}, 0, /*pad_start=*/true);
         // Only assert if info size was not already 16-byte aligned (info size = 16 + 4 + 10 + 4 = 34 bytes -> pad = 14).
-        expect(Bundle::open(std::make_shared<MemoryFile>(pad_past_eof), &err) == nullptr,
+        expect(Bundle::open(std::make_shared<MemoryFile>(pad_past_eof), &err) == nullptr &&
+                   err == "blocks run past end of file",
                "kPaddingAtStart pushing data_at past EOF rejected (" + err + ")");
     }
 }
