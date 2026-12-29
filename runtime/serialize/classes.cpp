@@ -150,6 +150,7 @@ const Field kMonoBehaviourFields[] = {
     RF(MonoBehaviour, "m_Enabled", Bool, enabled),
     RF_STRUCT(MonoBehaviour, "m_Script", script, PPtr),
     RF(MonoBehaviour, "m_Name", String, name),
+    RF_OPT(MonoBehaviour, "m_EditorClassIdentifier", String, editor_class_identifier),
 };
 TABLE(MonoBehaviour, "MonoBehaviour", kMonoBehaviourFields);
 

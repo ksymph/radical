@@ -236,6 +236,7 @@ private:
     static void cached_memory_of(const unity::MonoBehaviour* o, HeapBytes& structs, HeapBytes& raw_blobs) {
         structs.add(sizeof(unity::MonoBehaviour));
         structs.add(string_heap_bytes(o->name));
+        structs.add(string_heap_bytes(o->editor_class_identifier));
         raw_blobs.add(o->raw.capacity());
     }
     static void cached_memory_of(const unity::MonoScript* o, HeapBytes& structs, HeapBytes&) {

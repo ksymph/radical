@@ -126,7 +126,8 @@ struct Compiler {
         Op op;
         if (fixed >= 0) {
             std::vector<Op>& ops = block(b);
-            if (!ops.empty() && ops.back().code == OpCode::SkipFixed && !ops.back().align) {
+            if (!ops.empty() && !(b == 0 && ops.size() == p.bound_root_ops_) &&
+                ops.back().code == OpCode::SkipFixed && !ops.back().align) {
                 ops.back().arg += static_cast<uint32_t>(fixed);
                 ops.back().align = n.aligned();
                 return;
@@ -254,9 +255,11 @@ struct Compiler {
             }
             if (hit) {
                 emit_field(b, c, *hit, base);
+                if (b == 0 && node == 0) p.bound_root_ops_ = p.blocks_[0].size();
             } else if (inside) {
                 compile_children(b, c, bound, base);
                 if (t.nodes[c].aligned()) set_align_last(b);
+                if (b == 0 && node == 0) p.bound_root_ops_ = p.blocks_[0].size();
             } else {
                 emit_skip(b, c);
             }
@@ -271,7 +274,15 @@ std::unique_ptr<Program> Program::compile(const TypeTree& tree, const FieldTable
     if (tree.nodes.empty()) return p;
     Compiler c{tree, *p, context};
     c.compile_struct(0, 0, table, 0);
-    if (tree.nodes[0].aligned()) c.set_align_last(0);
+    if (tree.nodes[0].aligned()) {
+        if (p->blocks_[0].size() == p->bound_root_ops_) {
+            Op a;
+            a.code = OpCode::Align;
+            p->blocks_[0].push_back(a);
+        } else {
+            c.set_align_last(0);
+        }
+    }
     auto is_skip_op = [](OpCode code) {
         return code == OpCode::SkipFixed || code == OpCode::SkipString || code == OpCode::SkipVector ||
                code == OpCode::SkipNode || code == OpCode::Align;
@@ -362,6 +373,10 @@ bool Program::run(ByteReader& r, void* dst, uint64_t object_offset) const {
 
 bool Program::run_fields(ByteReader& r, void* dst, uint64_t object_offset) const {
     return run_block(0, active_root_ops_, r, static_cast<uint8_t*>(dst), object_offset);
+}
+
+bool Program::run_bound_fields(ByteReader& r, void* dst, uint64_t object_offset) const {
+    return run_block(0, bound_root_ops_, r, static_cast<uint8_t*>(dst), object_offset);
 }
 
 bool Program::run_block(uint32_t block, size_t limit, ByteReader& r, uint8_t* dst, uint64_t object_offset) const {
