@@ -45,6 +45,9 @@ pack_mod = _load_private_module('_radical_web_recovered_pack', RECOVERED_TOOLS /
 vita_mod = _load_private_module('_radical_web_recovered_vita', RECOVERED_TOOLS / 'vita.py')
 
 API_JSON = REPO / 'tools' / 'api.json'
+# The browser and native VPK paths use the same port tag and Vita version encoding.
+port_version = vita_mod.port_version
+app_version = vita_mod.app_version
 BASE_MANIFEST_FORMAT = 1
 AOT_BACKENDS = frozenset(('il2cpp', 'dn2cpp'))
 REL_PATH_RE = re.compile(r'^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$')
