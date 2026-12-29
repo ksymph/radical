@@ -2,6 +2,7 @@
 // RADICAL_WIN32_SHIM_HOST_TEST) and Windows command-line quoting (format_windows_command_line).
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -11,6 +12,9 @@
 namespace radical_vita_shim_host_test {
 int32_t GetLastError();
 void SetLastError(int32_t err);
+void CoTaskMemFree(intptr_t mem);
+uint32_t GetSystemDirectoryW(void* buffer, uint32_t size);
+uint32_t GetFullPathNameW(void* file_name, uint32_t buffer_len, void* buffer, intptr_t file_part);
 int32_t CloseHandle(intptr_t handle);
 int32_t ReadFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_read, void* overlapped);
 int32_t WriteFile(intptr_t handle, void* buffer, int32_t num_bytes, void* bytes_written, void* overlapped);
@@ -296,6 +300,36 @@ void test_dynamic_time_zone_info() {
            "GetDynTZ key_name UTC");
 }
 
+void test_system_directory() {
+    // Environment.GetFolderPath(System) pulls in both imports, including the
+    // UTF-16 marshaller's cleanup for the other special folders.
+    shim::CoTaskMemFree(0);
+    void* mem = std::malloc(16);
+    expect(mem != nullptr, "task memory allocation");
+    shim::CoTaskMemFree(reinterpret_cast<intptr_t>(mem));
+
+    constexpr char16_t path[] = u"ux0:data";
+    constexpr uint32_t needed = sizeof(path) / sizeof(path[0]);
+    expect_eq(shim::GetSystemDirectoryW(nullptr, 0), needed, "system directory size query");
+    expect_eq(shim::GetSystemDirectoryW(nullptr, needed), needed, "null buffer cannot receive the path");
+    std::vector<uint16_t> buf(32, 0xbeef);
+    expect_eq(shim::GetSystemDirectoryW(buf.data(), 0), needed, "zero capacity");
+    expect_eq(shim::GetSystemDirectoryW(buf.data(), needed - 1), needed, "no room for terminator");
+    expect(buf == std::vector<uint16_t>(32, 0xbeef), "short buffer untouched");
+    expect_eq(shim::GetSystemDirectoryW(buf.data(), needed), needed - 1, "exact fit excludes terminator");
+    expect(std::memcmp(buf.data(), path, sizeof(path)) == 0, "NUL-terminated UTF-16 system directory");
+    expect_eq(buf[needed], 0xbeef, "exact fit guard");
+
+    // CoreLib starts with a 32-character buffer. The device path must also
+    // survive the shim's Windows-to-Vita path normalization.
+    buf[0] = 0;
+    expect_eq(shim::GetSystemDirectoryW(buf.data(), 32), needed - 1, "CoreLib buffer");
+    expect_eq(buf[needed], 0xbeef, "oversized buffer guard");
+    uint16_t full[32] = {};
+    expect_eq(shim::GetFullPathNameW(buf.data(), 32, full, 0), needed - 1, "system directory full path length");
+    expect(std::memcmp(full, path, sizeof(path)) == 0, "system directory is absolute");
+}
+
 void test_aligned_and_system_shims() {
     constexpr int32_t kErrSuccess = 0;
     constexpr int32_t kErrPathNotFound = 3;
@@ -551,6 +585,7 @@ int main() {
     test_mutex_handles_and_file_rejection();
     test_expand_environment_strings();
     test_dynamic_time_zone_info();
+    test_system_directory();
     test_aligned_and_system_shims();
     test_bcrypt_hashing();
     if (failed) {
