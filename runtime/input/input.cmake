@@ -8,6 +8,7 @@ target_sources(radical_runtime PRIVATE
   runtime/player/screen.cpp
   runtime/player/timing.cpp
   runtime/bindings/input.cpp
+  runtime/bindings/event.cpp
   runtime/bindings/screen.cpp
 )
 if(WIN32)

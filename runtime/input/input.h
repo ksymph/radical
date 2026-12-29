@@ -73,6 +73,8 @@ void set_back_touch_supported(bool supported);
 // Pumps devices (window messages, XInput, the replay script for `frame`) and latches the state.
 // `dt` is the frame's unscaled delta time, for the axes' gravity and sensitivity.
 void begin_frame(int frame, float dt);
+// The frame number of the latched state (begin_frame's `frame`), for per-frame event queues.
+int frame_number();
 // Once, before the first frame and before any script's Awake: reads the axes, opens the devices and the script,
 // and publishes the joysticks there at start-up (the platform's, and the script's `frame -1 connect`), so
 // Input.GetJoystickNames names them from the start, as Unity's player does.
