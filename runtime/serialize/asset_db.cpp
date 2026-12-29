@@ -746,7 +746,9 @@ bool AssetDatabase::load_into(ObjectHandle h, const FieldTable& table, void* out
         st.buf = window;
         st.buf_cap = sizeof window;
         ByteReader r(&st, obj_size, h.file->big_endian());
-        const bool ok = remainder ? p->run(r, out, h.offset()) : p->run_fields(r, out, h.offset());
+        // Stop before trailing unbound top-level fields (e.g. embedded per-script MonoBehaviour
+        // fields in AssetBundles) so `remainder` captures them instead of skipping to EOF.
+        const bool ok = remainder ? p->run_bound_fields(r, out, h.offset()) : p->run_fields(r, out, h.offset());
         if (!ok) {
             RWARN("serialize", "%s: path id %lld (%s) failed to load", h.file->name().c_str(),
                   static_cast<long long>(h.info->path_id), table.name);
@@ -764,7 +766,7 @@ bool AssetDatabase::load_into(ObjectHandle h, const FieldTable& table, void* out
     }
     if (!h.file->read_object(*h.info, scratch_)) return false;
     ByteReader r(scratch_.data(), scratch_.size(), h.file->big_endian());
-    const bool ok = remainder ? p->run(r, out, h.offset()) : p->run_fields(r, out, h.offset());
+    const bool ok = remainder ? p->run_bound_fields(r, out, h.offset()) : p->run_fields(r, out, h.offset());
     if (!ok) {
         RWARN("serialize", "%s: path id %lld (%s) failed to load", h.file->name().c_str(),
               static_cast<long long>(h.info->path_id), table.name);

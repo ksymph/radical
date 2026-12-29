@@ -129,6 +129,10 @@ public:
     // Like run(), but stops after the last root op that populates a field (skipping trailing
     // unread fields). Use when the caller does not need r positioned at the object's end.
     bool run_fields(ByteReader& r, void* dst, uint64_t object_offset) const;
+    // Like run_fields(), but finishes the last matched top-level child (including any trailing
+    // skipped subfields and its alignment) while still stopping before trailing unbound top-level
+    // fields (such as embedded per-script MonoBehaviour fields after m_Name).
+    bool run_bound_fields(ByteReader& r, void* dst, uint64_t object_offset) const;
 
     size_t op_count() const;
     // Readable listing, for debugging.
@@ -146,6 +150,7 @@ private:
     const TypeTree* tree_ = nullptr;
     std::vector<std::vector<Op>> blocks_;  // block 0 is the root
     size_t active_root_ops_ = 0;           // prefix of blocks_[0] ending at the last non-skip op
+    size_t bound_root_ops_ = 0;            // prefix of blocks_[0] ending after the last matched root child
     friend struct Compiler;
 };
 

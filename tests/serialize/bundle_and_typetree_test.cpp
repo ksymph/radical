@@ -1905,6 +1905,390 @@ void test_large_uncompressed_and_mixed_unityfs_bundle() {
     }
 }
 
+void test_monobehaviour_embedded_typetree_remainder() {
+    auto add_pptr_node = [](TypeTree& t, uint8_t level, const char* type_name, const char* field_name) {
+        t.add_node(level, type_name, field_name, 12, 0, 1, 0);
+        t.add_node(static_cast<uint8_t>(level + 1), "int", "m_FileID", 4, 0, 1, 0);
+        t.add_node(static_cast<uint8_t>(level + 1), "SInt64", "m_PathID", 8, 0, 1, 0);
+    };
+    auto add_string_node = [](TypeTree& t, uint8_t level, const char* field_name) {
+        t.add_node(level, "string", field_name, -1, 0, 1, 0);
+        t.add_node(static_cast<uint8_t>(level + 1), "Array", "Array", -1, kAlignFlag, 1, 0);
+        t.add_node(static_cast<uint8_t>(level + 2), "int", "size", 4, 0, 1, 0);
+        t.add_node(static_cast<uint8_t>(level + 2), "char", "data", 1, 0, 1, 0);
+    };
+    auto add_mb_base_nodes = [&](TypeTree& t, bool with_name, bool with_editor_fields) {
+        t.class_id = unity::MonoBehaviour::kClassId;
+        t.add_node(0, "MonoBehaviour", "Base", -1, 0, 1, 0);
+        if (with_editor_fields) {
+            t.add_node(1, "unsigned int", "m_ObjectHideFlags", 4, 0, 1, 0);
+        }
+        add_pptr_node(t, 1, "PPtr<GameObject>", "m_GameObject");
+        t.add_node(1, "UInt8", "m_Enabled", 1, kAlignFlag, 1, 0);
+        if (with_editor_fields) {
+            t.add_node(1, "unsigned int", "m_EditorHideFlags", 4, 0, 1, 0);
+        }
+        add_pptr_node(t, 1, "PPtr<MonoScript>", "m_Script");
+        if (with_name) {
+            add_string_node(t, 1, "m_Name");
+        }
+        if (with_editor_fields) {
+            add_string_node(t, 1, "m_EditorClassIdentifier");
+        }
+    };
+
+    // Script A: embedded per-script TypeTree with int + string + PPtr after m_Name.
+    TypeTree t_script_a;
+    add_mb_base_nodes(t_script_a, /*with_name=*/true, /*with_editor_fields=*/false);
+    t_script_a.add_node(1, "int", "m_Health", 4, 0, 1, 0);
+    add_string_node(t_script_a, 1, "m_Title");
+    add_pptr_node(t_script_a, 1, "PPtr<Object>", "m_Target");
+    expect(t_script_a.finish(), "mb remainder: t_script_a finishes");
+
+    // Script B: embedded per-script TypeTree with a large byte vector (> 64 KiB streaming path).
+    TypeTree t_script_b;
+    add_mb_base_nodes(t_script_b, /*with_name=*/true, /*with_editor_fields=*/false);
+    t_script_b.add_node(1, "vector", "m_Blob", -1, 0, 1, 0);
+    t_script_b.add_node(2, "Array", "Array", -1, kAlignFlag, 1, 0);
+    t_script_b.add_node(3, "int", "size", 4, 0, 1, 0);
+    t_script_b.add_node(3, "UInt8", "data", 1, 0, 1, 0);
+    t_script_b.add_node(1, "int", "m_Checksum", 4, 0, 1, 0);
+    expect(t_script_b.finish(), "mb remainder: t_script_b finishes");
+
+    // Base-only (stripped-style) TypeTree: only m_GameObject, m_Enabled, m_Script, m_Name.
+    TypeTree t_base_only;
+    add_mb_base_nodes(t_base_only, /*with_name=*/true, /*with_editor_fields=*/false);
+    expect(t_base_only.finish(), "mb remainder: t_base_only finishes");
+
+    // Editor-built embedded TypeTree: m_ObjectHideFlags, m_EditorHideFlags, m_EditorClassIdentifier + script fields.
+    TypeTree t_editor;
+    add_mb_base_nodes(t_editor, /*with_name=*/true, /*with_editor_fields=*/true);
+    t_editor.add_node(1, "int", "m_Value", 4, 0, 1, 0);
+    add_string_node(t_editor, 1, "m_Note");
+    expect(t_editor.finish(), "mb remainder: t_editor finishes");
+
+    // Synthetic TypeTree omitting m_Name (ending at m_Script) + trailing script int.
+    TypeTree t_no_name;
+    add_mb_base_nodes(t_no_name, /*with_name=*/false, /*with_editor_fields=*/false);
+    t_no_name.add_node(1, "int", "m_AfterScript", 4, 0, 1, 0);
+    expect(t_no_name.finish(), "mb remainder: t_no_name finishes");
+
+    // Build a format-22 SerializedFile with all 5 MonoBehaviour types (each with its own type_index).
+    struct TypeEntry {
+        const TypeTree* tree;
+        int16_t script_idx;
+        uint8_t script_id_seed;
+    };
+    const std::vector<TypeEntry> type_entries = {
+        {&t_script_a, 0, 0x10},
+        {&t_script_b, 1, 0x20},
+        {&t_base_only, 2, 0x30},
+        {&t_editor, 3, 0x40},
+        {&t_no_name, 4, 0x50},
+    };
+
+    auto encode_mb_header = [](ByteWriter& w, int32_t go_fid, int64_t go_pid, bool enabled, int32_t sc_fid,
+                               int64_t sc_pid, const std::string* name, const std::string* editor_id = nullptr) {
+        if (editor_id) w.u32(0);  // m_ObjectHideFlags
+        w.i32(go_fid);
+        w.i64(go_pid);
+        w.u8(enabled ? 1 : 0);
+        w.align(4);
+        if (editor_id) w.u32(0);  // m_EditorHideFlags
+        w.i32(sc_fid);
+        w.i64(sc_pid);
+        if (name) w.aligned_string(*name);
+        if (editor_id) w.aligned_string(*editor_id);
+    };
+
+    // Managed payload for Script A: int(42) + string("hello") + PPtr(2, 9999).
+    ByteWriter managed_a(false);
+    managed_a.i32(42);
+    managed_a.aligned_string("hello");
+    managed_a.i32(2);
+    managed_a.i64(9999);
+
+    // Managed payload for Script B (> 64 KiB streaming path): 80 KiB byte vector + int checksum.
+    constexpr size_t kLargeBlobBytes = 80 * 1024 + 3;  // intentionally non-4-aligned length
+    ByteWriter managed_b(false);
+    managed_b.i32(static_cast<int32_t>(kLargeBlobBytes));
+    for (size_t i = 0; i < kLargeBlobBytes; ++i) {
+        managed_b.u8(static_cast<uint8_t>((i * 73u + 19u) & 0xFFu));
+    }
+    managed_b.align(4);
+    managed_b.i32(0x12345678);
+
+    // Managed payload for Editor-built object: int(777) + string("ed-note").
+    ByteWriter managed_ed(false);
+    managed_ed.i32(777);
+    managed_ed.aligned_string("ed-note");
+
+    // Managed payload for synthetic no-m_Name object: int(0x55AA1234).
+    ByteWriter managed_no_name(false);
+    managed_no_name.i32(0x55AA1234);
+
+    auto make_obj_bytes = [&](int32_t go_fid, int64_t go_pid, bool enabled, int32_t sc_fid, int64_t sc_pid,
+                              const std::string* name, const std::vector<uint8_t>& managed,
+                              const std::string* editor_id = nullptr) {
+        ByteWriter w(false);
+        encode_mb_header(w, go_fid, go_pid, enabled, sc_fid, sc_pid, name, editor_id);
+        if (!managed.empty()) w.raw(managed.data(), managed.size());
+        return w.buf;
+    };
+
+    std::vector<SyntheticObj> objs;
+    const std::string name_small = "SmallEmbedded";
+    objs.push_back({101, 0, make_obj_bytes(0, 1001, true, 1, 5001, &name_small, managed_a.buf)});
+
+    const std::string name_large = "LargeEmbedded";
+    objs.push_back({102, 1, make_obj_bytes(0, 1002, false, 1, 5002, &name_large, managed_b.buf)});
+
+    // Stripped-style (base 4-field TypeTree + trailing raw managed bytes): small and > 64 KiB large.
+    const std::string name_stripped_small = "StrippedSmall";
+    objs.push_back({103, 2, make_obj_bytes(0, 1003, true, 1, 5003, &name_stripped_small, managed_a.buf)});
+    const std::string name_stripped_large = "StrippedLarge";
+    objs.push_back({104, 2, make_obj_bytes(0, 1004, true, 1, 5004, &name_stripped_large, managed_b.buf)});
+
+    // Empty managed-field payload (0 bytes after m_Name).
+    const std::string name_empty_payload = "EmptyPayload";
+    objs.push_back({105, 2, make_obj_bytes(0, 1005, true, 1, 5005, &name_empty_payload, {})});
+
+    // Non-aligned m_Name lengths 0, 1, 2, 3, 4, 5 with embedded Script A TypeTree.
+    const std::vector<std::string> align_names = {"", "a", "ab", "abc", "abcd", "abcde"};
+    for (size_t i = 0; i < align_names.size(); ++i) {
+        objs.push_back({static_cast<int64_t>(200 + i), 0,
+                        make_obj_bytes(0, static_cast<int64_t>(2000 + i), (i % 2) == 0, 1, 5001,
+                                       &align_names[i], managed_a.buf)});
+    }
+
+    // Editor-built MonoBehaviour with non-4-aligned m_EditorClassIdentifier after m_Name.
+    const std::string name_ed = "EditorAsset";
+    const std::string ed_id = "Asm::MyNs::MyType";  // length 17 (non-4-aligned)
+    objs.push_back({301, 3, make_obj_bytes(0, 3001, true, 1, 5006, &name_ed, managed_ed.buf, &ed_id)});
+
+    // Synthetic MonoBehaviour omitting m_Name.
+    objs.push_back({302, 4, make_obj_bytes(0, 3002, true, 1, 5007, nullptr, managed_no_name.buf)});
+
+    // Serialize format-22 file containing all types and objects.
+    ByteWriter meta(false);
+    meta.buf.resize(48, 0);
+    meta.cstr("6000.0.60f1");
+    meta.i32(19);
+    meta.boolean(true);  // enable_type_tree
+    meta.i32(static_cast<int32_t>(type_entries.size()));
+    for (const TypeEntry& te : type_entries) {
+        meta.i32(te.tree->class_id);
+        meta.boolean(false);
+        meta.i16(te.script_idx);
+        uint8_t sid[16];
+        for (int k = 0; k < 16; ++k) sid[k] = static_cast<uint8_t>(te.script_id_seed + k);
+        meta.raw(sid, 16);
+        meta.raw(te.tree->layout_hash(), 16);
+        write_typetree_blob_v22(meta, *te.tree);
+        meta.i32(0);  // dependencies
+    }
+    std::vector<uint64_t> rel_offsets;
+    uint64_t cur_rel = 0;
+    for (const auto& o : objs) {
+        cur_rel = (cur_rel + 7) & ~uint64_t(7);
+        rel_offsets.push_back(cur_rel);
+        cur_rel += o.payload.size();
+    }
+    meta.i32(static_cast<int32_t>(objs.size()));
+    for (size_t i = 0; i < objs.size(); ++i) {
+        meta.align(4);
+        meta.i64(objs[i].path_id);
+        meta.u64(rel_offsets[i]);
+        meta.u32(static_cast<uint32_t>(objs[i].payload.size()));
+        meta.i32(objs[i].type_index);
+    }
+    meta.i32(static_cast<int32_t>(type_entries.size()));  // scripts
+    for (size_t i = 0; i < type_entries.size(); ++i) {
+        meta.i32(0);
+        meta.align(4);
+        meta.i64(static_cast<int64_t>(5001 + i));
+    }
+    meta.i32(0);  // externals
+    meta.i32(0);  // ref types
+    meta.cstr("mb-remainder-test");
+
+    const uint32_t metadata_size = static_cast<uint32_t>(meta.buf.size() - 48);
+    meta.align(16);
+    const uint64_t data_offset = meta.buf.size();
+    for (size_t i = 0; i < objs.size(); ++i) {
+        const size_t target = static_cast<size_t>(data_offset + rel_offsets[i]);
+        if (meta.buf.size() < target) meta.buf.resize(target, 0);
+        meta.raw(objs[i].payload.data(), objs[i].payload.size());
+    }
+    const uint64_t total_size = meta.buf.size();
+    ByteWriter hdr(true);
+    hdr.u32(0); hdr.u32(0); hdr.u32(22); hdr.u32(0);
+    hdr.u8(0); hdr.u8(0); hdr.u8(0); hdr.u8(0);
+    hdr.u32(metadata_size);
+    hdr.u64(total_size);
+    hdr.u64(data_offset);
+    hdr.u64(0);
+    std::memcpy(meta.buf.data(), hdr.buf.data(), 48);
+
+    // Pack into a real UnityFS LZ4 AssetBundle and mount in AssetDatabase.
+    const std::vector<uint8_t> bundle_bytes = build_unityfs_lz4_bundle(
+        {{"CAB-mb-bundle", 4, meta.buf}}, 16 * 1024, /*info_at_end=*/true, /*pad_data_start=*/true);
+    std::string err;
+    auto bundle = Bundle::open(std::make_shared<MemoryFile>(bundle_bytes), &err);
+    expect(bundle != nullptr, "mb remainder: UnityFS bundle opens cleanly (" + err + ")");
+    if (!bundle) return;
+
+    struct NullFS final : IFileSystem {
+        std::unique_ptr<IFile> open(const std::string&) override { return nullptr; }
+    } nfs;
+    AssetDatabase db(nfs, "", "");
+    expect(db.mount_bundle(bundle), "mb remainder: AssetDatabase::mount_bundle succeeds");
+    SerializedFile* sf = db.file("CAB-mb-bundle");
+    expect(sf != nullptr, "mb remainder: AssetDatabase::file opens CAB-mb-bundle");
+    if (!sf) return;
+
+    // 1. Small embedded-TypeTree MonoBehaviour (<= 64 KiB scratch path) via load() and get().
+    {
+        ObjectHandle h = db.find(sf, 101);
+        unity::MonoBehaviour mb;
+        expect(db.load(h, mb), "mb remainder: small embedded load() succeeds");
+        expect_eq(mb.game_object.file_id, 0, "mb remainder: small embedded m_GameObject.file_id");
+        expect_eq(mb.game_object.path_id, int64_t(1001), "mb remainder: small embedded m_GameObject.path_id");
+        expect(mb.enabled, "mb remainder: small embedded m_Enabled");
+        expect_eq(mb.script.file_id, 1, "mb remainder: small embedded m_Script.file_id");
+        expect_eq(mb.script.path_id, int64_t(5001), "mb remainder: small embedded m_Script.path_id");
+        expect_eq(mb.name, name_small, "mb remainder: small embedded m_Name");
+        expect(mb.raw == managed_a.buf, "mb remainder: small embedded raw matches exact managed payload");
+
+        const unity::MonoBehaviour* cached = db.get<unity::MonoBehaviour>(h);
+        expect(cached != nullptr && cached->name == name_small && cached->raw == managed_a.buf,
+               "mb remainder: small embedded get<MonoBehaviour>() returns exact raw payload");
+    }
+
+    // 2. Large embedded-TypeTree MonoBehaviour (> 64 KiB streaming path).
+    {
+        ObjectHandle h = db.find(sf, 102);
+        expect(h && h.size() > 64 * 1024, "mb remainder: large embedded object exceeds 64 KiB streaming threshold");
+        unity::MonoBehaviour mb;
+        expect(db.load(h, mb), "mb remainder: large embedded load() succeeds");
+        expect_eq(mb.game_object.path_id, int64_t(1002), "mb remainder: large embedded m_GameObject.path_id");
+        expect(!mb.enabled, "mb remainder: large embedded m_Enabled == false");
+        expect_eq(mb.script.path_id, int64_t(5002), "mb remainder: large embedded m_Script.path_id");
+        expect_eq(mb.name, name_large, "mb remainder: large embedded m_Name");
+        expect_eq(mb.raw.size(), managed_b.buf.size(), "mb remainder: large embedded raw size");
+        expect(mb.raw == managed_b.buf, "mb remainder: large embedded raw matches exact >64 KiB managed payload");
+    }
+
+    // 3. Distinct MonoBehaviour script types do not alias in SerializedFile::layout() or AssetDatabase::program().
+    {
+        const ObjectInfo* oa = sf->find(101);
+        const ObjectInfo* ob = sf->find(102);
+        expect(oa && ob && sf->layout(*oa).tree != sf->layout(*ob).tree,
+               "mb remainder: distinct scripts in same bundle have distinct TypeTree pointers");
+        const Program* pa = db.program(sf, *oa, unity::MonoBehaviour::kFields);
+        const Program* pb = db.program(sf, *ob, unity::MonoBehaviour::kFields);
+        expect(pa != nullptr && pb != nullptr && pa != pb,
+               "mb remainder: distinct scripts compile to distinct cached Programs");
+    }
+
+    // 4. Stripped-style (base 4-field TypeTree + trailing raw bytes) for both small and large objects.
+    {
+        unity::MonoBehaviour mb_small;
+        expect(db.load(db.find(sf, 103), mb_small), "mb remainder: stripped small load() succeeds");
+        expect_eq(mb_small.name, name_stripped_small, "mb remainder: stripped small m_Name");
+        expect(mb_small.raw == managed_a.buf, "mb remainder: stripped small raw matches exact managed payload");
+
+        ObjectHandle h_large = db.find(sf, 104);
+        expect(h_large && h_large.size() > 64 * 1024, "mb remainder: stripped large exceeds 64 KiB");
+        unity::MonoBehaviour mb_large;
+        expect(db.load(h_large, mb_large), "mb remainder: stripped large load() succeeds");
+        expect_eq(mb_large.name, name_stripped_large, "mb remainder: stripped large m_Name");
+        expect(mb_large.raw == managed_b.buf, "mb remainder: stripped large raw matches exact >64 KiB payload");
+    }
+
+    // 5. Empty managed-field payload (0 bytes after m_Name).
+    {
+        unity::MonoBehaviour mb;
+        expect(db.load(db.find(sf, 105), mb), "mb remainder: empty managed payload load() succeeds");
+        expect_eq(mb.name, name_empty_payload, "mb remainder: empty payload m_Name");
+        expect(mb.raw.empty(), "mb remainder: empty payload yields 0-byte raw");
+    }
+
+    // 6. Non-aligned m_Name string lengths 0..5 consume exact 4-byte padding before raw begins.
+    for (size_t i = 0; i < align_names.size(); ++i) {
+        unity::MonoBehaviour mb;
+        const std::string tag = "mb remainder: m_Name len " + std::to_string(i);
+        expect(db.load(db.find(sf, static_cast<int64_t>(200 + i)), mb), tag + " load() succeeds");
+        expect_eq(mb.name, align_names[i], (tag + " m_Name").c_str());
+        expect(mb.enabled == ((i % 2) == 0), tag + " m_Enabled");
+        expect(mb.raw == managed_a.buf, tag + " raw starts at exact 4-byte-aligned managed payload");
+    }
+
+    // 7. Editor-built MonoBehaviour with m_EditorClassIdentifier after m_Name.
+    {
+        unity::MonoBehaviour mb;
+        expect(db.load(db.find(sf, 301), mb), "mb remainder: editor-built load() succeeds");
+        expect_eq(mb.name, name_ed, "mb remainder: editor-built m_Name");
+        expect_eq(mb.editor_class_identifier, ed_id, "mb remainder: editor-built m_EditorClassIdentifier");
+        expect(mb.raw == managed_ed.buf,
+               "mb remainder: editor-built raw begins right after aligned m_EditorClassIdentifier");
+    }
+
+    // 8. Synthetic MonoBehaviour TypeTree omitting m_Name (ending at m_Script).
+    {
+        unity::MonoBehaviour mb;
+        expect(db.load(db.find(sf, 302), mb), "mb remainder: no-m_Name load() succeeds");
+        expect_eq(mb.game_object.path_id, int64_t(3002), "mb remainder: no-m_Name m_GameObject.path_id");
+        expect_eq(mb.script.path_id, int64_t(5007), "mb remainder: no-m_Name m_Script.path_id");
+        expect(mb.name.empty(), "mb remainder: no-m_Name keeps empty name");
+        expect(mb.raw == managed_no_name.buf, "mb remainder: no-m_Name raw matches trailing script field");
+    }
+
+    // 9. Program::run_bound_fields() vs run_fields() when the last matched top-level child is an aligned
+    //    struct with a trailing unbound subfield followed by trailing unbound root fields.
+    {
+        TypeTree t;
+        t.class_id = 1099;
+        t.add_node(0, "HeaderWithTail", "Base", -1, 0, 1, 0);
+        t.add_node(1, "SubHeader", "m_Header", -1, kAlignFlag, 1, 0);
+        t.add_node(2, "UInt8", "version", 1, 0, 1, 0);
+        t.add_node(2, "UInt8", "reserved", 1, 0, 1, 0);
+        t.add_node(1, "int", "m_Payload", 4, 0, 1, 0);
+        expect(t.finish(), "mb remainder: HeaderWithTail tree finishes");
+
+        struct SubOut { uint8_t version = 0; };
+        struct RootOut { SubOut header; };
+        static const Field kSubFields[] = {RADICAL_SER_FIELD(SubOut, "version", U8, version)};
+        static const FieldTable kSubTable = {"SubHeader", kSubFields, 1};
+        static const Field kRootFields[] = {RADICAL_SER_STRUCT(RootOut, "m_Header", header, &kSubTable)};
+        static const FieldTable kRootTable = {"HeaderWithTail", kRootFields, 1};
+
+        ByteWriter w(false);
+        w.u8(7);     // version
+        w.u8(0xAA);  // reserved
+        w.align(4);  // m_Header kAlignFlag (2 pad bytes)
+        w.i32(0xCAFEBABE);
+
+        auto prog = Program::compile(t, kRootTable, nullptr);
+        expect(prog != nullptr, "mb remainder: HeaderWithTail Program::compile succeeds");
+        if (prog) {
+            RootOut o_fields;
+            ByteReader r_fields(w.buf.data(), w.buf.size(), false);
+            expect(prog->run_fields(r_fields, &o_fields, 0) && o_fields.header.version == 7 &&
+                       r_fields.pos() == 1,
+                   "run_fields() stops right after last populated scalar");
+
+            RootOut o_bound;
+            ByteReader r_bound(w.buf.data(), w.buf.size(), false);
+            expect(prog->run_bound_fields(r_bound, &o_bound, 0) && o_bound.header.version == 7 &&
+                       r_bound.pos() == 4 && r_bound.remaining() == 4,
+                   "run_bound_fields() finishes bound struct + alignment and leaves trailing unbound root field");
+            expect_eq(r_bound.i32(), static_cast<int32_t>(0xCAFEBABE),
+                      "run_bound_fields() remainder begins at exact trailing root field");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1915,5 +2299,6 @@ int main() {
     test_large_uncompressed_and_mixed_unityfs_bundle();
     test_malformed_bounds();
     test_skip_node_aligned_scalar_vectors();
+    test_monobehaviour_embedded_typetree_remainder();
     return summary("bundle_and_typetree");
 }

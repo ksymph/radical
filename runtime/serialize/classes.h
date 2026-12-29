@@ -128,6 +128,7 @@ struct MonoBehaviour {
     bool enabled = true;
     PPtr script;
     std::string name;
+    std::string editor_class_identifier;  // optional editor-only field after m_Name
     // The managed fields after the native header, for the managed deserializer.
     std::vector<uint8_t> raw;
     static const FieldTable kFields;

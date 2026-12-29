@@ -254,9 +254,11 @@ struct Compiler {
             }
             if (hit) {
                 emit_field(b, c, *hit, base);
+                if (b == 0 && node == 0) p.bound_root_ops_ = p.blocks_[0].size();
             } else if (inside) {
                 compile_children(b, c, bound, base);
                 if (t.nodes[c].aligned()) set_align_last(b);
+                if (b == 0 && node == 0) p.bound_root_ops_ = p.blocks_[0].size();
             } else {
                 emit_skip(b, c);
             }
@@ -362,6 +364,10 @@ bool Program::run(ByteReader& r, void* dst, uint64_t object_offset) const {
 
 bool Program::run_fields(ByteReader& r, void* dst, uint64_t object_offset) const {
     return run_block(0, active_root_ops_, r, static_cast<uint8_t*>(dst), object_offset);
+}
+
+bool Program::run_bound_fields(ByteReader& r, void* dst, uint64_t object_offset) const {
+    return run_block(0, bound_root_ops_, r, static_cast<uint8_t*>(dst), object_offset);
 }
 
 bool Program::run_block(uint32_t block, size_t limit, ByteReader& r, uint8_t* dst, uint64_t object_offset) const {
