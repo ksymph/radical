@@ -2,6 +2,8 @@
 
 Builds, packages, runs, and profiles a game pack ([game-pack.md](game-pack.md)) for PS Vita (Vita3K and real consoles) using `dn2cpp` — Radical's only ARMv7 AOT backend (`build.py --arch armv7` refuses `--backend il2cpp`, `vita_target: 10`).
 
+See the [Vita port guide](port-vita.md) for template setup, shared data staging and device testing.
+
 ## Key files
 
 | Path | Role |
