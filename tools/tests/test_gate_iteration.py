@@ -21,6 +21,25 @@ import gate
 
 
 class InputKeyTest(unittest.TestCase):
+    def test_generator_change_invalidates_only_builds_with_retained_schemas(self):
+        registry = gate.load_registry({}, include_unconfigured=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            gate.git(repo, "init")
+            generator = repo / "tools/typetrees/gen_schema.py"
+            generator.parent.mkdir(parents=True)
+
+            def keys(source):
+                generator.write_bytes(source)
+                gate.git(repo, "add", "-A")
+                tree = gate.git(repo, "write-tree")
+                return {g: gate.subtree_key(repo, tree, gate.game_assembly_inputs(registry[g]["runtime"]))
+                        for g in ("superhot", "rubinite")}
+
+            before, after = keys(b"original"), keys(b"changed")
+            self.assertNotEqual(before["superhot"], after["superhot"])
+            self.assertEqual(before["rubinite"], after["rubinite"])
+
     def test_tool_and_gameassembly_dependencies(self):
         # Use real Git trees so the test covers nested inputs, absent files and directory object IDs.
         shaders = runpy.run_path(str(gate.REPO / "tools/recovered/precompile_shaders.py"))["SHADER_SOURCE_FILES"]
@@ -257,6 +276,13 @@ class QueueTest(unittest.TestCase):
 
 
 class BatchTest(unittest.TestCase):
+    def test_schemas_and_route_checks_must_be_kept_by_the_build(self):
+        for runtime in ({"kind": "prebuilt", "schemas": "schemas", "keep": ["schemas"]},
+                        {"kind": "dn2cpp", "keep": ["work"]}):
+            entry = {"runtime": runtime, "routes": {"replay": {"check": "tools/check.py"}}}
+            with self.assertRaisesRegex(SystemExit, "runtime.keep"):
+                gate.load_registry({"gate": {"games": {"local": entry}}})
+
     def test_optional_install_is_opt_in_for_batches_and_explicit_for_list(self):
         with patch.dict(gate.os.environ, SUPERHOT_GAME=""):
             self.assertNotIn("superhot", gate.load_registry({}))

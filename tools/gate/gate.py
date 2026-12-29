@@ -142,6 +142,11 @@ def load_registry(cfg, *, include_unconfigured=False):
             raise SystemExit(f"{game}: features must be a list drawn from {ENGINE_FEATURES}")
         entry["features"] = tuple(f for f in ENGINE_FEATURES if f in features)
         routes = {n: dict(r) for n, r in entry.get("routes", {}).items()}
+        rt = entry.get("runtime", {})
+        for path in [rt.get("schemas"), *(r.get("check") for r in routes.values())]:
+            if path and (rt.get("kind") != "dn2cpp" or
+                         not any(Path(path).is_relative_to(k) for k in rt.get("keep", []))):
+                raise SystemExit(f"{game}: {path} must be retained by a dn2cpp build in runtime.keep")
         for rname, r in routes.items():
             try:
                 expected = validate_expect(r.get("expect"), where=f"{game}/{rname}")
@@ -639,6 +644,11 @@ def side_commit(spec, repo):
     return commit, f"{commit[:10]} ({spec})"
 
 
+def game_assembly_inputs(runtime):
+    # Only ports that retain their own schemas run the generator as part of the PC build.
+    return (*GA_INPUTS, "tools/typetrees/gen_schema.py") if runtime.get("schemas") else GA_INPUTS
+
+
 def subtree_key(repo, commit, paths, *extra):
     # Resolve all files and directories in one Git call. An absent path has the same marker across commits.
     entries = git(repo, "ls-tree", commit, "--", *paths)
@@ -853,7 +863,7 @@ class Builder:
         # The key: Radical's trees that go into a GameAssembly (the pipeline, runtime/dn2cpp, the dn2cpp pin in
         # tools/recovered/vita.py and its patch), the port's tree, the runtime entry, and the installed game's build
         # (a store update changes the assemblies the port's build reads).
-        key = subtree_key(REPO, commit, GA_INPUTS, game, git(port, "rev-parse", f"{port_commit}^{{tree}}"),
+        key = subtree_key(REPO, commit, game_assembly_inputs(rt), game, git(port, "rev-parse", f"{port_commit}^{{tree}}"),
                           json.dumps({k: v for k, v in rt.items() if k not in ("staged", "keep")}, sort_keys=True),
                           f"dn2cpp {dn2cpp_pin(commit)}", f"game {game_build_id(install)}")
         out = self.cache / "ga" / game / key[:16]
