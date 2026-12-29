@@ -454,6 +454,10 @@ struct ShaderBlob {
     // before the next shader. Gameplay rendering uses the bounded FrameSegmentCache cleared at frame end.
     serialize::SerializedFile* file = nullptr;
     std::vector<CompressedSeg> compressed;
+    // Unity 2018 and earlier: one segment per platform whose decompressed bytes start with
+    // `count` followed by `count` {offset, length} pairs (no segment index). Unity 2019.3+ writes
+    // nested per-platform segment arrays and the entry table carries a segment index per entry.
+    bool flat_entry_table = false;
     mutable bool entries_loaded = false;
     mutable bool entries_ok = false;
     mutable std::vector<Entry> entries;
@@ -522,8 +526,10 @@ struct ShaderBlob {
         Reader hr{hdr, 4};
         const int32_t count = hr.i32();
         constexpr int32_t kMaxEntries = 1 << 20;
-        if (!hr.ok || count < 0 || count > kMaxEntries || uint64_t(count) > (uint64_t(seg0_len) - 4) / 12) return false;
-        const size_t table_bytes = 4 + size_t(count) * 12;
+        if (!hr.ok || count < 0 || count > kMaxEntries) return false;
+        const size_t entry_bytes = flat_entry_table ? 8 : 12;
+        if (uint64_t(count) > (uint64_t(seg0_len) - 4) / entry_bytes) return false;
+        const size_t table_bytes = 4 + size_t(count) * entry_bytes;
         std::vector<uint8_t> tbl(table_bytes);
         const long tbl_got = (table_bytes == seg0_len)
                                  ? serialize::lz4_decompress(src, src_len, tbl.data(), table_bytes)
@@ -536,7 +542,7 @@ struct ShaderBlob {
             Entry e;
             e.offset = r.i32();
             e.length = r.i32();
-            e.segment = r.i32();
+            e.segment = flat_entry_table ? 0 : r.i32();
             entries.push_back(e);
         }
         entries_ok = r.ok;
@@ -689,7 +695,9 @@ bool read_blob(V root, int platform_index, ShaderBlob& out) {
     V offs = root["offsets"].at(size_t(platform_index));
     V clens = root["compressedLengths"].at(size_t(platform_index));
     V dlens = root["decompressedLengths"].at(size_t(platform_index));
-    // Before 2019.3 these are flat arrays (one segment per platform).
+    // Before 2019.3 these are flat arrays (one segment per platform) and the entry table is
+    // {offset, length} pairs with no segment index.
+    out.flat_entry_table = !offs.size();
     size_t segs = offs.size() ? offs.size() : 1;
     out.compressed.reserve(segs);
     for (size_t s = 0; s < segs; s++) {
@@ -1013,17 +1021,133 @@ void read_pass_keywords(V indices, bool local, const std::map<int, std::string>&
     }
 }
 
+// Unity 2018/2019.x store each SerializedPlayerSubProgram's parameter metadata in the asset itself
+// (m_VectorParams/m_MatrixParams/m_ConstantBuffers/m_TextureParams/m_Samplers), not in a separate
+// parameter blob. 2019.3+ moved it into m_ParameterBlobIndices / m_CommonParameters.
+void read_flat_subprogram_params(V sp, const std::map<int, std::string>& names, ProgramVariant& out) {
+    auto name_of = [&](V idx) {
+        auto it = names.find(int(idx.i(-1)));
+        return it == names.end() ? std::string() : it->second;
+    };
+    auto add_param = [&](CBLayout& cb, V p, bool matrix) {
+        CBParam cp;
+        cp.name = name_of(p["m_NameIndex"]);
+        cp.prop = property_id(cp.name);
+        cp.offset = int(p["m_Index"].i());
+        cp.array_size = int(p["m_ArraySize"].i());
+        cp.type = int(p["m_Type"].i());
+        if (matrix) {
+            cp.matrix = true;
+            cp.rows = cp.columns = int(p["m_RowCount"].i(4));
+        } else {
+            cp.rows = int(p["m_Dim"].i(4));
+        }
+        normalize_vector_param(cp);
+        cb.params.push_back(std::move(cp));
+    };
+    // Named constant buffers (with m_ConstantBufferBindings giving each a register slot).
+    V cbs = sp["m_ConstantBuffers"];
+    for (size_t i = 0; i < cbs.size(); i++) {
+        V c = cbs.at(i);
+        CBLayout cb;
+        cb.name = name_of(c["m_NameIndex"]);
+        cb.prop = property_id(cb.name);
+        cb.size = int(c["m_Size"].i());
+        V mats = c["m_MatrixParams"];
+        for (size_t k = 0; k < mats.size(); k++) add_param(cb, mats.at(k), true);
+        V vecs = c["m_VectorParams"];
+        for (size_t k = 0; k < vecs.size(); k++) add_param(cb, vecs.at(k), false);
+        V structs = c["m_StructParams"];
+        for (size_t k = 0; k < structs.size(); k++) {
+            V s = structs.at(k);
+            std::string sname = name_of(s["m_NameIndex"]);
+            V vmembers = s["m_VectorMembers"];
+            for (size_t m = 0; m < vmembers.size(); m++) {
+                V mm = vmembers.at(m);
+                CBParam cp;
+                cp.name = sname + "." + name_of(mm["m_NameIndex"]);
+                cp.prop = property_id(cp.name);
+                cp.offset = int(mm["m_Index"].i());
+                cp.array_size = int(mm["m_ArraySize"].i());
+                cp.type = int(mm["m_Type"].i());
+                cp.rows = int(mm["m_Dim"].i(4));
+                normalize_vector_param(cp);
+                cb.params.push_back(std::move(cp));
+            }
+            V mmembers = s["m_MatrixMembers"];
+            for (size_t m = 0; m < mmembers.size(); m++) {
+                V mm = mmembers.at(m);
+                CBParam cp;
+                cp.name = sname + "." + name_of(mm["m_NameIndex"]);
+                cp.prop = property_id(cp.name);
+                cp.offset = int(mm["m_Index"].i());
+                cp.array_size = int(mm["m_ArraySize"].i());
+                cp.type = int(mm["m_Type"].i());
+                cp.matrix = true;
+                cp.rows = cp.columns = int(mm["m_RowCount"].i(4));
+                cb.params.push_back(std::move(cp));
+            }
+        }
+        out.cbs.push_back(std::move(cb));
+    }
+    V binds = sp["m_ConstantBufferBindings"];
+    for (size_t i = 0; i < binds.size(); i++) {
+        const std::string bname = name_of(binds.at(i)["m_NameIndex"]);
+        const int slot = int(binds.at(i)["m_Index"].i());
+        for (CBLayout& cb : out.cbs)
+            if (cb.name == bname) cb.slot = slot;
+    }
+    // Per-program params with no named buffer: Unity's default $Globals (slot 0).
+    V vecs = sp["m_VectorParams"];
+    V mats = sp["m_MatrixParams"];
+    if (vecs.size() || mats.size()) {
+        CBLayout* globals = nullptr;
+        for (CBLayout& cb : out.cbs)
+            if (cb.name.empty()) globals = &cb;
+        if (!globals) {
+            out.cbs.emplace_back();
+            globals = &out.cbs.back();
+            globals->slot = 0;
+        }
+        for (size_t k = 0; k < mats.size(); k++) add_param(*globals, mats.at(k), true);
+        for (size_t k = 0; k < vecs.size(); k++) add_param(*globals, vecs.at(k), false);
+        for (const CBParam& cp : globals->params) globals->size = std::max(globals->size, cp.offset + 16);
+    }
+    V texs = sp["m_TextureParams"];
+    for (size_t i = 0; i < texs.size(); i++) {
+        TexBinding t;
+        t.name = name_of(texs.at(i)["m_NameIndex"]);
+        t.prop = property_id(t.name);
+        t.slot = int(texs.at(i)["m_Index"].i());
+        t.sampler_slot = int(texs.at(i)["m_SamplerIndex"].i(-1));
+        t.dim = int(texs.at(i)["m_Dim"].i(2));
+        out.textures.push_back(std::move(t));
+    }
+    V samplers = sp["m_Samplers"];
+    for (size_t i = 0; i < samplers.size(); i++) {
+        InlineSampler s;
+        s.flags = uint32_t(samplers.at(i)["sampler"].i());
+        s.slot = int(samplers.at(i)["bindPoint"].i());
+        out.samplers.push_back(s);
+    }
+}
+
 void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob>& blob,
                 const std::map<int, std::string>& names, const std::string& shader, int pass, const char* what,
                 ShaderData& data, bool pass_straight_alpha, bool is_prepass_final, StageProgram& out) {
     V tiers = prog["m_PlayerSubPrograms"];
     V flat = prog["m_SubPrograms"];
     const bool inline_params = !tiers && flat.size() && flat.at(0)["m_GlobalKeywordIndices"];
+    // Unity 2018/2019/2020.1 store a flat m_SubPrograms list (each with m_KeywordIndices), unlike
+    // 2019.3+/2020's nested m_PlayerSubPrograms tiers and 2020.3+'s m_SubPrograms with global/local
+    // keyword indices. Treat the flat list as one tier.
+    const bool flat_single_tier = !tiers && !inline_params && flat.size() != 0;
     V param_tiers = prog["m_ParameterBlobIndices"];
     std::shared_ptr<StageCommonParams> common = parse_common(prog["m_CommonParameters"], names);
     std::set<std::vector<uint16_t>> seen_keywords;
-    for (size_t t = 0; t < (inline_params ? 1 : tiers.size()); t++) {
-        V list = inline_params ? flat : tiers.at(t);
+    const size_t tier_count = inline_params || flat_single_tier ? 1 : tiers.size();
+    for (size_t t = 0; t < tier_count; t++) {
+        V list = (inline_params || flat_single_tier) ? flat : tiers.at(t);
         V params = param_tiers.at(t);
         for (size_t i = 0; i < list.size(); i++) {
             V sp = list.at(i);
@@ -1063,6 +1187,7 @@ void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob
                 if (k < data.keyword_names.size()) def->keyword_names.push_back(data.keyword_names[k]);
             pv.deferred = std::move(def);
             pv.materialized = false;
+            if (flat_single_tier) read_flat_subprogram_params(sp, names, pv);
             out.variants.push_back(std::move(pv));
         }
     }

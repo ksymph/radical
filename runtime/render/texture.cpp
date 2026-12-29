@@ -1602,7 +1602,10 @@ struct RenderTextureData {
     std::string name;
     int32_t width = 256;
     int32_t height = 256;
-    int32_t color_format = fmt::R8G8B8A8_UNorm;
+    int32_t color_format = fmt::None;
+    // Unity 2019.3+ stores m_GraphicsFormat (GraphicsFormat). Before that, m_ColorFormat is a
+    // RenderTextureFormat instead. -1 marks m_GraphicsFormat absent so m_ColorFormat is converted.
+    int32_t graphics_format = -1;
     int32_t depth_format = fmt::None;
     int32_t legacy_depth_format = 0;  // Unity <=2021 RenderTexture.m_DepthFormat (0=None, 1=16-bit, 2=24-bit, 3=32-bit)
     bool use_mipmap = false;
@@ -1614,6 +1617,7 @@ const serialize::Field kRenderTextureFields[] = {
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_Width", I32, width),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_Height", I32, height),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_ColorFormat", I32, color_format),
+    RADICAL_SER_FIELD_OPT(RenderTextureData, "m_GraphicsFormat", I32, graphics_format),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_DepthStencilFormat", I32, depth_format),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_DepthFormat", I32, legacy_depth_format),
     RADICAL_SER_FIELD_OPT(RenderTextureData, "m_MipMap", Bool, use_mipmap),
@@ -1631,6 +1635,10 @@ const serialize::FieldTable kRenderTextureTable = {
 Object* load_render_texture(serialize::ObjectHandle h) {
     RenderTextureData d;
     if (!assets::db().load_into(h, kRenderTextureTable, &d)) return nullptr;
+    // Before Unity 2019.3 the asset stores only m_ColorFormat (RenderTextureFormat); 2019.3+ writes
+    // m_GraphicsFormat and m_ColorFormat is a legacy mirror. Convert when only the legacy field is present.
+    if (d.graphics_format < 0) d.color_format = fmt::from_render_texture_format(d.color_format, false);
+    else d.color_format = d.graphics_format;
     if (d.depth_format == fmt::None && d.legacy_depth_format > 0) {
         switch (d.legacy_depth_format) {
             case 1: d.depth_format = fmt::D16_UNorm; break;
