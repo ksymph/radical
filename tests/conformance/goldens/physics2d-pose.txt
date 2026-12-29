@@ -1,0 +1,27 @@
+BEGIN physics2d-pose default
+moved transform=f:404F5C1B body=f:404F5C1B awake=1
+rounded transform=f:404F5C29 body=f:404F5C29 awake=1
+stepped transform=f:404F5C29 body=f:404F5C29 awake=1
+sleep transform=f:404F5C29 body=f:404F5C29 awake=0
+sleepingEdit transform=f:404F5C1B body=f:404F5C1B awake=1
+moved transform=f:BF400012 body=f:BF400012 awake=1
+rounded transform=f:BF400000 body=f:BF400000 awake=1
+stepped transform=f:BF400000 body=f:BF400000 awake=1
+sleep transform=f:BF400000 body=f:BF400000 awake=0
+sleepingEdit transform=f:BF400012 body=f:BF400012 awake=1
+moved transform=f:C0B70A45 body=f:C0B70A45 awake=1
+rounded transform=f:C0B70A3D body=f:C0B70A3D awake=1
+stepped transform=f:C0B70A3D body=f:C0B70A3D awake=1
+sleep transform=f:C0B70A3D body=f:C0B70A3D awake=0
+sleepingEdit transform=f:C0B70A45 body=f:C0B70A45 awake=1
+moved transform=f:447A0010 body=f:447A0010 awake=1
+rounded transform=f:447A0000 body=f:447A0000 awake=1
+stepped transform=f:447A0000 body=f:447A0000 awake=1
+sleep transform=f:447A0000 body=f:447A0000 awake=0
+sleepingEdit transform=f:447A0010 body=f:447A0010 awake=1
+moved transform=f:47000001 body=f:47000001 awake=1
+rounded transform=f:47000000 body=f:47000000 awake=1
+stepped transform=f:47000000 body=f:47000000 awake=1
+sleep transform=f:47000000 body=f:47000000 awake=0
+sleepingEdit transform=f:47000001 body=f:47000001 awake=1
+END

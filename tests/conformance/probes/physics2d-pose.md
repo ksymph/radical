@@ -1,0 +1,1 @@
+Exact Transform and Rigidbody2D positions after small spring-connected body movements, rounding to a hundredth, the next simulation step and a Transform edit while asleep. Includes large world coordinates.
