@@ -132,6 +132,8 @@ internal static class BrowserIl2Cpp
             TypeFromHandle = program.TypeFromHandle,
         };
 
+        var replaced = replacedByPort == null ? new HashSet<MethodDef>()
+            : model.Methods.Where(replacedByPort).ToHashSet();
         var work = new List<(MethodDef Method, MethodInst? Shared)>();
         foreach (MethodDef method in model.Methods)
         {
@@ -139,7 +141,7 @@ internal static class BrowserIl2Cpp
             if (!AssemblyEmitter.HasIlBody(method)) continue;
             // Keep the emitter's method declaration and placeholder when a port
             // unconditionally supplies the entire body in its repair pass.
-            if (replacedByPort?.Invoke(method) == true) continue;
+            if (replaced.Contains(method)) continue;
             if (method.DeclaringType.GenericParameters.Length != 0 || method.GenericParameters.Length != 0)
             {
                 if (SharedBody(model, program, method) is { } open) work.Add((method, open));
@@ -157,6 +159,11 @@ internal static class BrowserIl2Cpp
         const int batch = 2000;
         for (int start = 0; start < work.Count; start += batch)
         {
+            // Rewind also analyzes callees as possible inlined code. Mark
+            // replacements unavailable there, including in accessor discovery.
+            foreach (var cache in new[] { program.Kept, program.KeptForAccessors })
+                foreach (var method in replaced)
+                    cache.Methods[(method, RecoveryCache.Whole)] = new RecoveryCache.Body(null, 0, false);
             RecoverBatch(program.Fork(), start, Math.Min(batch, work.Count - start));
             foreach (var cache in new[] { program.Kept, program.KeptForAccessors })
             {
