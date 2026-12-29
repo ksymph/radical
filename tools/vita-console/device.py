@@ -7,15 +7,14 @@ the local config lists (its `consoles`, docs/local-config.md; tools/local_config
 lock file, and refuse any other address, or every address when there is no local config. A console marked
 `only_while_held` is a fallback: it is used only while the other console's lock is held. Before every connection a
 Console checks the lock receipt that Radical's `tools/vita-console/lock.py run vita-device` (LOCK_TOOL) gives the
-command it runs: RADICAL_LOCKS names vita-device, VITA_DEVICE_LOCK (or lock.py's default, vita-port-kit's shared
-<LOCALAPPDATA>/vita-port-kit/vita-device.lock) is this host's lock file, that file's `pid` line is
-RADICAL_DEVICE_LOCK_PID, and that lock.py process is still alive. The receipt of a vita-port-kit port's lock.py
-(RUB_LOCKS and RUB_DEVICE_LOCK_PID) passes the same checks: both write the same lock file. A typo in the host, or a lock
-taken for another console, stops the tool before it connects. wrapper_env(host) is the environment to start lock.py
-with, so it takes the host's own lock file:
+command it runs. RADICAL_LOCKS names vita-device, VITA_DEVICE_LOCK points to this host's lock file, the file's
+`pid` line matches RADICAL_DEVICE_LOCK_PID, and that lock.py process is still alive. Older wrappers can use the
+shared legacy lock path and RUB_ receipt variables. A typo in the host, or a lock taken for another console,
+stops the tool before it connects. Pass --host to lock.py or start it with env=device.wrapper_env(host).
 
-    python -I tools/vita-console/lock.py run vita-device "<you>: <purpose>" --wait 1800 -- <command...>
+    python -I tools/vita-console/lock.py run vita-device "<you>: <purpose>" --host <ip|usb:auto> --wait 1800 -- <command...>
 
+Commands to run under the lock:
     python -I tools/vita-console/device.py --host <ip|usb:auto> df [ux0:]
     python -I tools/vita-console/device.py --host <ip|usb:auto> hash <console folder>  # agent's SHA-256 of every file
     python -I tools/vita-console/device.py --host <ip|usb:auto> ls <console folder>
@@ -331,8 +330,8 @@ def require_lock(host, env=None, alive=None):
     want = lock_file(host)
     prefix = next((p for p in RECEIPT_PREFIXES if LOCK in (env.get(f"{p}_LOCKS") or "").split(",")), None)
     if prefix is None:
-        raise Failed(f"run this inside `python -I {LOCK_TOOL.relative_to(ROOT).as_posix()} run {LOCK} ...`, started "
-                     f"with VITA_DEVICE_LOCK={want} ({host}'s lock; device.wrapper_env gives that environment)")
+        raise Failed(f"run this inside `python -I {LOCK_TOOL.relative_to(ROOT).as_posix()} run {LOCK} "
+                     f"<holder> --host {host} -- ...`")
     held = env.get("VITA_DEVICE_LOCK") or str(lock_home() / DEFAULT_LOCK_FILE)
     if not _same(held, want):
         raise Failed(f"the console lock held here is {held}, not {want}: that lock doesn't cover {host}")

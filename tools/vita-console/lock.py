@@ -1,17 +1,18 @@
 """Radical's own lock for the Vita hardware that several sessions on one PC share: the PS Vita console (vita-device)
 and the Vita host's Vita3K instances (vita3k-<n>). Windows only, standard library only.
 
-    python -I tools/vita-console/lock.py run <name> "<holder: purpose>" [--wait SECONDS] -- <command...>
+    python -I tools/vita-console/lock.py run vita-device "<holder: purpose>" --host <console> [--wait SECONDS] -- <command...>
+    python -I tools/vita-console/lock.py run vita3k-<n> "<holder: purpose>" [--wait SECONDS] -- <command...>
     python -I tools/vita-console/lock.py take <name> "<holder: purpose>" [--wait SECONDS]
     python -I tools/vita-console/lock.py release <name> "<holder>"
     python -I tools/vita-console/lock.py wait <name> [--wait SECONDS]
-    python -I tools/vita-console/lock.py status
+    python -I tools/vita-console/lock.py status [--host <console>]
 
-<name> is vita-device or vita3k-<n>. The lock files have the layout and format the vita-port-kit ports' lock.py
-uses, so Radical and those ports exclude each other:
-- vita-device: VITA_DEVICE_LOCK, else <kit_home>/vita-device.lock where <kit_home> is VITA_PORT_KIT_HOME or
-  %LOCALAPPDATA%/vita-port-kit (vita-port-kit's shared console lock). tools/vita-console/device.py's wrapper_env sets
-  VITA_DEVICE_LOCK to the lock file the local config binds the console to (docs/local-config.md).
+<name> is vita-device or vita3k-<n>. For any vita-device action, --host selects the console's configured lock
+(docs/local-config.md). Pass the same host to the command after --. Only run gives it a live lock receipt.
+- vita-device: --host uses device.wrapper_env for admission. Port wrappers that already use wrapper_env can
+  omit --host. Without it, VITA_DEVICE_LOCK selects the file, falling back for compatibility with older ports
+  to vita-device.lock under VITA_PORT_KIT_HOME or %LOCALAPPDATA%/vita-port-kit.
 - vita3k-<n>: <dir>/vita3k-<n>.lock, where <dir> is RADICAL_VITA3K_LOCKS, else the local config's vita3k_locks: the
   folder every session running instances on the Vita host takes them in. With neither, vita3k-<n> is refused.
 
@@ -507,19 +508,38 @@ def run(name, holder, wait, command):
         release(name, holder)
 
 
-def status():
+def status(console_only=False):
+    if console_only:
+        return show_status([DEVICE])
     try:
         instances = sorted((p.stem for p in vita3k_dir().glob("vita3k-*.lock") if INSTANCE.fullmatch(p.stem)),
                            key=lambda n: int(n.split("-")[1]))
     except Refused as e:
         instances = []
         print(f"vita3k-<n>    not shown: {e}")
-    names = [DEVICE] + instances
+    return show_status([DEVICE] + instances)
+
+
+def show_status(names):
     for name in names:
         note = " (stale: its lock.py has ended; the next take removes it)" if may_clear(name, text_of(name)) else ""
         waiting = waiters(name)
         print(f"{name:12} {holding(name)}{note}{f' ({len(waiting)} waiting)' if waiting else ''}  [{path(name)}]")
     return 0
+
+
+def console_lock(host, action):
+    """Use the same binding and fallback rules as port wrappers, without requiring a port checkout."""
+    spec = importlib.util.spec_from_file_location("radical_vita_device", Path(__file__).with_name("device.py"))
+    device = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(device)
+    try:
+        if action in ("run", "take"):
+            return device.wrapper_env(host)["VITA_DEVICE_LOCK"]
+        # Inspecting or releasing a fallback must still work after the primary goes free.
+        return str(device.lock_file(host))
+    except device.Failed as e:
+        raise Refused(str(e)) from None
 
 
 def main(argv=None):
@@ -534,12 +554,18 @@ def main(argv=None):
     ap.add_argument("holder", nargs="?", help='"<you>: <purpose>"; release needs only the name')
     ap.add_argument("--wait", type=float, default=0, metavar="SECONDS",
                     help="take, run, wait: how long to wait for the lock (default 0: fail at once)")
+    ap.add_argument("--host", metavar="CONSOLE", help="select this console's lock from the local config (vita-device only)")
     a = ap.parse_args(argv)
+    previous_lock = os.environ.get("VITA_DEVICE_LOCK")
     try:
         if os.name != "nt":
             raise Refused("tools/vita-console/lock.py is Windows-only (its locks name Windows processes)")
+        if a.host is not None:
+            if a.name != DEVICE and not (a.action == "status" and a.name is None):
+                ap.error("--host is for vita-device only")
+            os.environ["VITA_DEVICE_LOCK"] = console_lock(a.host, a.action)
         if a.action == "status":
-            return status()
+            return status(console_only=a.host is not None)
         if a.name is None:
             ap.error(f"{a.action} needs a lock name")
         path(a.name)
@@ -555,6 +581,12 @@ def main(argv=None):
     except Refused as e:
         print(f"lock.py: {e}", file=sys.stderr, flush=True)
         return 2
+    finally:
+        if a.host is not None:
+            if previous_lock is None:
+                os.environ.pop("VITA_DEVICE_LOCK", None)
+            else:
+                os.environ["VITA_DEVICE_LOCK"] = previous_lock
 
 
 if __name__ == "__main__":
