@@ -11,8 +11,28 @@ Unattended runs must be hidden, silent, and bounded (`AGENTS.md`): `RADICAL_WIND
 `tools/coverage/common.py` (put `tools/coverage` on `sys.path` after checking `run_harness` in `tools/api.json`):
 - `set_work(path)`, `output_dir(path)` (must stay strictly under work), `fresh_dir(path)` (only removes `.radical-coverage-output`-marked dirs).
 - `child_env(**extra)`: strips inherited `RADICAL_*`, sets `RADICAL_WINDOW=hidden`, `RADICAL_AUDIO=null`, `RADICAL_FIXED_DT=1`, `RADICAL_SYSTEM_LANGUAGE=English`, refuses visible window / speaker audio.
-- `run_radical(exe, game, work, schemas, frames, env, timeout=1800, game_assembly=None, il2cpp_data=None, steam_appid=None)`: runs bounded frames and writes `<work>/stdout.txt`. Pairs `game_assembly` + `il2cpp_data` for IL2CPP builds; for `dn2cpp` builds invoke the host directly with `--game-assembly` and omit `--il2cpp-data`.
+- `run_radical(exe, game, work, schemas, frames, env, timeout=1800, ...)` runs bounded frames and writes `<work>/stdout.txt`. Supply both `game_assembly` and `il2cpp_data` for recovered IL2CPP builds.
 - `EXE` / `SCHEMAS`: `build/radical.exe` and `work/typetrees`.
+
+### Verified Windows dn2cpp packages
+
+Pass the game pack and package directory together. The harness checks the install against the pack, then checks the pack digest, game build, backend and DLL SHA-256 in `build-info.json` before launching. A failed check stops the run. The command includes `--game-assembly` and omits `--il2cpp-data`.
+
+```python
+common.run_radical(exe, game, work, schemas, 120, common.child_env(),
+                   pack=PACK, dn2cpp_package=PACKAGE)
+```
+
+Ports that manage their own run and play sessions can keep their environment, frame policy, working directory and output handling. Use absolute paths when changing directories.
+
+```python
+def launch(exe, game, work, schemas, frames, env):
+    cmd = common.dn2cpp_command(exe, game, work, schemas, frames, pack=PACK, package=PACKAGE)
+    work.mkdir(parents=True, exist_ok=True)
+    return subprocess.call(cmd, env=env, cwd=work)
+```
+
+For checks without a launch, `common.verified_dn2cpp_assembly(game, PACK, PACKAGE)` returns the DLL path. All three calls accept `pack_env=` to resolve pack inputs separately from the child environment.
 
 ## Environment variables
 
