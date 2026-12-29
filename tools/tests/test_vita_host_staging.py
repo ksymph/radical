@@ -665,6 +665,37 @@ class BuildAndEmuScripts(unittest.TestCase):
         self.assertTrue(resolved_vpk.endswith("/launch/rel-eng/out/radical_vita.vpk"), resolved_vpk)
         self.assertTrue(resolved_out.endswith("/launch/rel-eng/emu"), resolved_out)
 
+    def test_probe_override_mounts_only_schemas_and_requested_data(self):
+        bash = _bash()
+        if not bash:
+            self.skipTest("no bash available")
+        # Run just the remote mount selection against local directories, without Docker or SSH.
+        script = (REPO / "tools/recovered/vita_emu.sh").read_text(encoding="utf-8")
+        block = script[script.index("EXTRA_MOUNTS=()"):script.index("INNER_CMD=")]
+        check = ('set -eu\nVROOT=$PWD\nTP_ROOT=$PWD/override\nVFS=/vfs\nPROBES=1\nDATA_DIR=$1\n'
+                 + block + 'printf "%s\\n" "${EXTRA_MOUNTS[@]}"\n')
+        for name, override, expected in [
+            (None, False, ["typetrees"]),
+            ("other", False, ["typetrees", "other"]),
+            ("t2d", False, ["typetrees", "t2d"]),
+            ("typetrees", False, ["typetrees"]),
+            ("other", True, ["typetrees"]),
+        ]:
+            with self.subTest(name=name, override=override), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for sub in ("typetrees", "other", "t2d"):
+                    (root / "data/Vita3K/ux0/radical-data" / sub).mkdir(parents=True)
+                if override:
+                    (root / "override/other").mkdir(parents=True)
+                    (root / "override/other/local").touch()
+                data = f"ux0:radical-data/{name}/Data" if name else "-"
+                result = subprocess.run([bash, "-c", check, "_", data], cwd=root,
+                                        capture_output=True, text=True, check=True)
+                mounts = result.stdout.splitlines()[1::2]
+                self.assertEqual([m.split(":/vfs/ux0/radical-data", 1)[1] for m in mounts],
+                                 [":ro"] + [f"/{sub}:ro" for sub in expected])
+                self.assertEqual((root / "override/t2d").exists(), name == "t2d")
+
     def test_engine_emu_locks_holds_cleanup_order_and_scp_errors(self):
         """tools/vita-engine/emu.sh (vita_emu.sh --probes) refuses --instance 0, acquires remote locks + texture-pack
         reader hold, sweeps by label before & after wait $DPID, uses bounded EEXIST-only mkdir, and fails on scp

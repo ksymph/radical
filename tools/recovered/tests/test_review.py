@@ -93,9 +93,9 @@ class CompareChecks(unittest.TestCase):
         env = common.child_env()
         with mock.patch.object(common.subprocess, "run", side_effect=fake_run):
             common.run_radical(root / "radical.exe", root / "game", root, root / "schemas", 5, env)
-            common.run_radical(root / "radical.exe", root / "game", root, root / "schemas", 5, env, steam_appid=1718460)
+            common.run_radical(root / "radical.exe", root / "game", root, root / "schemas", 5, env, steam_appid=123456)
         self.assertNotIn("--steam-appid", seen[0])
-        self.assertEqual(seen[1][seen[1].index("--steam-appid") + 1], "1718460")
+        self.assertEqual(seen[1][seen[1].index("--steam-appid") + 1], "123456")
 
 
 H1 = "A" * 40
