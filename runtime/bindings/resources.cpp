@@ -967,6 +967,22 @@ RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::LoadSceneAsy
                                           must_complete_next_frame);
 }
 
+// Unity 2018/2019 legacy entry point: a managed string instead of the ManagedSpanWrapper overload.
+RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::UnloadSceneNameIndexInternal(System.String,System.Int32,System.Boolean,UnityEngine.SceneManagement.UnloadSceneOptions,System.Boolean&)",
+              intptr_t, scene_api_unload_scene_name_index_legacy,
+              (Il2CppString* scene_name, int32_t scene_build_index, bool immediately, int32_t options,
+               bool* out_success)) {
+    const int32_t handle = player::scene_handle_by_name_or_index(managed::to_utf8(scene_name), scene_build_index);
+    if (immediately) {
+        bool ok = handle && player::unload_scene_runtime(handle);
+        if (out_success) *out_success = ok;
+        return ok ? player::create_completed_async_op() : 0;
+    }
+    intptr_t op = handle ? player::queue_unload_scene_async(handle) : 0;
+    if (out_success) *out_success = op != 0;
+    return op;
+}
+
 RADICAL_ICALL("UnityEngine.SceneManagement.SceneManagerAPIInternal::UnloadSceneNameIndexInternal_Injected(UnityEngine.Bindings.ManagedSpanWrapper&,System.Int32,System.Boolean,UnityEngine.SceneManagement.UnloadSceneOptions,System.Boolean&)",
               intptr_t, scene_api_unload_scene_name_index,
               (ManagedSpanWrapper* scene_name, int32_t scene_build_index, bool immediately, int32_t options,
