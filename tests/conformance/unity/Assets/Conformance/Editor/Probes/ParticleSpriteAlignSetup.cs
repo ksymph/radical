@@ -8,7 +8,7 @@ namespace RadicalConformance
 {
     static class ParticleSpriteAlignSetup
     {
-        static Sprite MakePngSprite(string fileName, int w, int h, int rx, int ry, int rw, int rh,
+        internal static Sprite MakePngSprite(string fileName, int w, int h, int rx, int ry, int rw, int rh,
             SpriteMeshType meshType, Vector2 pivot)
         {
             var tex = new Texture2D(w, h, TextureFormat.RGBA32, false);

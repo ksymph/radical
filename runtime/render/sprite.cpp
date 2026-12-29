@@ -12,6 +12,7 @@
 #include <cstring>
 #include <mutex>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 
 #include "assets/assets.h"
@@ -7931,33 +7932,96 @@ const ser::Field kSpriteVertexFields[] = {
 };
 SER_TABLE(kSpriteVertexTable, "VertexData", kSpriteVertexFields);
 
-struct SpriteRDData {
+// An atlas supplies the texture fields of m_RD, never the sprite's mesh.
+struct SpriteTextureData {
     u::PPtr texture;
     u::PPtr alpha_texture;
     std::vector<SecondaryTexData> secondary_textures;
-    std::vector<SubMeshData> sub_meshes;
-    std::vector<uint8_t> index_buffer;
-    SpriteVertexData vertex_data;
     u::Rect texture_rect{0, 0, 0, 0};
     u::Vector2 texture_rect_offset{0, 0};
     uint32_t settings_raw = 0;
     Vec4Data uv_transform{0, 0, 0, 0};
     float downscale_multiplier = 1.0f;
 };
+
+#define SPRITE_TEXTURE_FIELDS(T, path)                                                            \
+    SER_STRUCT(T, path "texture", surface.texture, &u::PPtr::kFields),                            \
+    SER_STRUCT(T, path "alphaTexture", surface.alpha_texture, &u::PPtr::kFields),                 \
+    SER_ARRAY(T, path "secondaryTextures", surface.secondary_textures, &kSecondaryTexVecOps),     \
+    SER_STRUCT(T, path "textureRect", surface.texture_rect, &u::Rect::kFields),                   \
+    SER_STRUCT(T, path "textureRectOffset", surface.texture_rect_offset, &u::Vector2::kFields),   \
+    SER_FLD(T, path "settingsRaw", U32, surface.settings_raw),                                    \
+    SER_STRUCT(T, path "uvTransform", surface.uv_transform, &kVec4Table),                       \
+    SER_FLD(T, path "downscaleMultiplier", F32, surface.downscale_multiplier)
+
+struct SpriteRDData {
+    SpriteTextureData surface;
+    std::vector<SubMeshData> sub_meshes;
+    std::vector<uint8_t> index_buffer;
+    SpriteVertexData vertex_data;
+};
 const ser::Field kSpriteRDFields[] = {
-    SER_STRUCT(SpriteRDData, "texture", texture, &u::PPtr::kFields),
-    SER_STRUCT(SpriteRDData, "alphaTexture", alpha_texture, &u::PPtr::kFields),
-    SER_ARRAY(SpriteRDData, "secondaryTextures", secondary_textures, &kSecondaryTexVecOps),
+    SPRITE_TEXTURE_FIELDS(SpriteRDData, ""),
     SER_ARRAY(SpriteRDData, "m_SubMeshes", sub_meshes, &kSubMeshVecOps),
     SER_FLD(SpriteRDData, "m_IndexBuffer", Bytes, index_buffer),
     SER_STRUCT(SpriteRDData, "m_VertexData", vertex_data, &kSpriteVertexTable),
-    SER_STRUCT(SpriteRDData, "textureRect", texture_rect, &u::Rect::kFields),
-    SER_STRUCT(SpriteRDData, "textureRectOffset", texture_rect_offset, &u::Vector2::kFields),
-    SER_FLD(SpriteRDData, "settingsRaw", U32, settings_raw),
-    SER_STRUCT(SpriteRDData, "uvTransform", uv_transform, &kVec4Table),
-    SER_FLD(SpriteRDData, "downscaleMultiplier", F32, downscale_multiplier),
 };
 SER_TABLE(kSpriteRDTable, "SpriteRenderData", kSpriteRDFields);
+
+struct RenderDataKey {
+    uint32_t guid[4]{};
+    int64_t local_id = 0;
+
+    bool operator<(const RenderDataKey& other) const {
+        return std::tie(guid[0], guid[1], guid[2], guid[3], local_id) <
+               std::tie(other.guid[0], other.guid[1], other.guid[2], other.guid[3], other.local_id);
+    }
+};
+const ser::Field kRenderDataKeyFields[] = {
+    SER_FLD(RenderDataKey, "first.data[0]", U32, guid[0]),
+    SER_FLD(RenderDataKey, "first.data[1]", U32, guid[1]),
+    SER_FLD(RenderDataKey, "first.data[2]", U32, guid[2]),
+    SER_FLD(RenderDataKey, "first.data[3]", U32, guid[3]),
+    SER_FLD(RenderDataKey, "second", I64, local_id),
+};
+SER_TABLE(kRenderDataKeyTable, "RenderDataKey", kRenderDataKeyFields);
+
+struct SpriteAtlasEntry {
+    RenderDataKey key;
+    SpriteTextureData surface;
+};
+const ser::Field kSpriteAtlasEntryFields[] = {
+    SER_STRUCT(SpriteAtlasEntry, "first", key, &kRenderDataKeyTable),
+    SPRITE_TEXTURE_FIELDS(SpriteAtlasEntry, "second."),
+};
+#undef SPRITE_TEXTURE_FIELDS
+SER_TABLE(kSpriteAtlasEntryTable, "SpriteAtlasEntry", kSpriteAtlasEntryFields);
+const ser::ArrayOps kSpriteAtlasEntries = {&kSpriteAtlasEntryTable, ser::vec_resize<std::vector<SpriteAtlasEntry>>,
+                                           ser::vec_at<std::vector<SpriteAtlasEntry>>};
+
+struct SpriteAtlasData {
+    static constexpr int32_t kClassId = 687078895;
+    static const ser::FieldTable kFields;
+
+    // AssetDatabase::get owns the decoded map until file table release or database teardown.
+    // Sort once in place so we don't need a second index or rely on Unity's GUID ordering.
+    mutable std::vector<SpriteAtlasEntry> entries;
+    mutable bool sorted = false;
+
+    const SpriteTextureData* find(const RenderDataKey& key) const {
+        if (!sorted) {
+            std::sort(entries.begin(), entries.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
+            sorted = true;
+        }
+        auto it = std::lower_bound(entries.begin(), entries.end(), key,
+                                   [](const auto& e, const auto& k) { return e.key < k; });
+        return it != entries.end() && !(key < it->key) ? &it->surface : nullptr;
+    }
+};
+const ser::Field kSpriteAtlasFields[] = {
+    SER_ARRAY(SpriteAtlasData, "m_RenderDataMap", entries, &kSpriteAtlasEntries),
+};
+SER_TABLE(SpriteAtlasData::kFields, "SpriteAtlas", kSpriteAtlasFields);
 
 const ser::ArrayOps kSpriteVec2VecOps = {&u::Vector2::kFields, ser::vec_resize<std::vector<u::Vector2>>,
                                          ser::vec_at<std::vector<u::Vector2>>};
@@ -7976,6 +8040,8 @@ struct SpriteData {
     u::Vector2 pivot{0.5f, 0.5f};
     uint32_t extrude = 0;
     bool is_polygon = false;
+    RenderDataKey render_data_key;
+    u::PPtr sprite_atlas;
     SpriteRDData rd;
     std::vector<std::vector<u::Vector2>> physics_shapes;
 };
@@ -7988,6 +8054,8 @@ const ser::Field kSpriteFields[] = {
     SER_STRUCT(SpriteData, "m_Pivot", pivot, &u::Vector2::kFields),
     SER_FLD(SpriteData, "m_Extrude", U32, extrude),
     SER_FLD(SpriteData, "m_IsPolygon", Bool, is_polygon),
+    SER_STRUCT(SpriteData, "m_RenderDataKey", render_data_key, &kRenderDataKeyTable),
+    SER_STRUCT(SpriteData, "m_SpriteAtlas", sprite_atlas, &u::PPtr::kFields),
     SER_STRUCT(SpriteData, "m_RD", rd, &kSpriteRDTable),
     SER_ARRAY(SpriteData, "m_PhysicsShape", physics_shapes, &kSpritePhysicsShapeVecOps),
 };
@@ -8174,19 +8242,33 @@ Object* load_sprite(ser::ObjectHandle h) {
     sp->is_polygon = d.is_polygon;
 
     const SpriteRDData& rd = d.rd;
-    sp->texture = fast_object_cast<Texture2D>(assets::load(h.file, rd.texture));
-    sp->alpha_texture = fast_object_cast<Texture2D>(assets::load(h.file, rd.alpha_texture));
-    for (const SecondaryTexData& item : rd.secondary_textures) {
+    const SpriteTextureData* surface = &rd.surface;
+    auto* texture_file = h.file;
+    if (surface->texture.null() && !d.sprite_atlas.null()) {
+        const auto atlas = assets::db().resolve(h.file, d.sprite_atlas);
+        if (const auto* data = assets::db().get<SpriteAtlasData>(atlas)) {
+            const auto* entry = data->find(d.render_data_key);
+            if (entry && !entry->texture.null()) {
+                surface = entry;
+                texture_file = atlas.file;  // All the entry's PPtrs are relative to its own file.
+            }
+        }
+    }
+    sp->texture = fast_object_cast<Texture2D>(assets::load(texture_file, surface->texture));
+    sp->alpha_texture = fast_object_cast<Texture2D>(assets::load(texture_file, surface->alpha_texture));
+    for (const SecondaryTexData& item : surface->secondary_textures) {
         Sprite::SecondaryTexture st;
         st.name = item.name;
-        st.texture = fast_object_cast<Texture2D>(assets::load(h.file, item.texture));
+        st.texture = fast_object_cast<Texture2D>(assets::load(texture_file, item.texture));
         if (!st.name.empty() && st.texture) sp->secondary_textures.push_back(std::move(st));
     }
-    sp->texture_rect = {rd.texture_rect.x, rd.texture_rect.y, rd.texture_rect.width, rd.texture_rect.height};
-    sp->texture_rect_offset = {rd.texture_rect_offset.x, rd.texture_rect_offset.y};
-    sp->settings_raw = rd.settings_raw;
-    sp->uv_transform = {rd.uv_transform.x, rd.uv_transform.y, rd.uv_transform.z, rd.uv_transform.w};
-    sp->downscale_multiplier = rd.downscale_multiplier;
+    const auto& rect = surface->texture_rect;
+    sp->texture_rect = {rect.x, rect.y, rect.width, rect.height};
+    sp->texture_rect_offset = {surface->texture_rect_offset.x, surface->texture_rect_offset.y};
+    sp->settings_raw = surface->settings_raw;
+    const auto& uv = surface->uv_transform;
+    sp->uv_transform = {uv.x, uv.y, uv.z, uv.w};
+    sp->downscale_multiplier = surface->downscale_multiplier;
     if (!d.physics_shapes.empty()) {
         sp->physics_shapes.reserve(d.physics_shapes.size());
         for (const auto& poly : d.physics_shapes) {
