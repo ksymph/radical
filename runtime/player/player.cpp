@@ -109,6 +109,7 @@ struct Messages {
     const MethodInfo* on_application_focus = nullptr;
     const MethodInfo* on_application_pause = nullptr;
     const MethodInfo* on_application_quit = nullptr;
+    const MethodInfo* on_level_was_loaded = nullptr;
     const MethodInfo* on_will_render_object = nullptr;
     const MethodInfo* on_became_visible = nullptr;
     const MethodInfo* on_became_invisible = nullptr;
@@ -190,6 +191,22 @@ const MethodInfo* find_message(Il2CppClass* klass, const char* name, uint32_t ar
     return nullptr;
 }
 
+// SendMessage and OnLevelWasLoaded choose the first declaration with zero or one parameter,
+// derived class first. A later overload cannot replace it even if the parameter type is wrong.
+const MethodInfo* first_message_receiver(Il2CppClass* klass, const char* name) {
+    for (Il2CppClass* k = klass; k && k != managed::classes.mono_behaviour;
+         k = il2cpp::il2cpp_class_get_parent(k)) {
+        void* iter = nullptr;
+        while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
+            if (!il2cpp::il2cpp_method_is_instance(m) || std::strcmp(name, il2cpp::il2cpp_method_get_name(m)) != 0 ||
+                managed::takes_byref(m))
+                continue;
+            if (il2cpp::il2cpp_method_get_param_count(m) <= 1) return m;
+        }
+    }
+    return nullptr;
+}
+
 void send_visibility_message(GameObject* go, render::VisibilityMessage which);
 
 const Messages& messages_of(Il2CppClass* klass) {
@@ -225,6 +242,11 @@ const Messages& messages_of(Il2CppClass* klass) {
     m.on_application_focus = find_message(klass, "OnApplicationFocus", 1);
     m.on_application_pause = find_message(klass, "OnApplicationPause", 1);
     m.on_application_quit = find_message(klass, "OnApplicationQuit", 0);
+    if (const MethodInfo* level = first_message_receiver(klass, "OnLevelWasLoaded")) {
+        if (il2cpp::il2cpp_method_get_param_count(level) == 0 ||
+            il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_method_get_param(level, 0)) == IL2CPP_TYPE_I4)
+            m.on_level_was_loaded = level;
+    }
     m.on_will_render_object = find_message(klass, "OnWillRenderObject", 0);
     m.on_became_visible = find_message(klass, "OnBecameVisible", 0);
     m.on_became_invisible = find_message(klass, "OnBecameInvisible", 0);
@@ -285,6 +307,7 @@ const Messages& messages_of(Il2CppClass* klass) {
         {"OnPostRender", m.on_post_render},
         {"OnRenderImage", m.on_render_image}, {"OnApplicationFocus", m.on_application_focus},
         {"OnApplicationPause", m.on_application_pause}, {"OnApplicationQuit", m.on_application_quit},
+        {"OnLevelWasLoaded", m.on_level_was_loaded},
         {"OnWillRenderObject", m.on_will_render_object},
         {"OnBecameVisible", m.on_became_visible}, {"OnBecameInvisible", m.on_became_invisible}};
     for (auto& p : all)
@@ -1590,26 +1613,10 @@ const MessageReceiver& message_receiver(Il2CppClass* klass, const std::string& n
     const Key key{klass, name, value_class};
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
-    const MethodInfo* first = nullptr;
-    uint32_t first_argc = 0;
-    for (Il2CppClass* k = klass; k && k != managed::classes.mono_behaviour && !first;
-         k = il2cpp::il2cpp_class_get_parent(k)) {
-        void* iter = nullptr;
-        while (const MethodInfo* m = il2cpp::il2cpp_class_get_methods(k, &iter)) {
-            if (!il2cpp::il2cpp_method_is_instance(m) || name != il2cpp::il2cpp_method_get_name(m) ||
-                managed::takes_byref(m))
-                continue;
-            const uint32_t argc = il2cpp::il2cpp_method_get_param_count(m);
-            if (argc <= 1) {
-                first = m;
-                first_argc = argc;
-                break;
-            }
-        }
-    }
+    const MethodInfo* first = first_message_receiver(klass, name.c_str());
     MessageReceiver r;
     if (first) {
-        if (first_argc == 0) {
+        if (il2cpp::il2cpp_method_get_param_count(first) == 0) {
             r.method = first;
         } else if (!value_class) {
             RERROR_ONCE_KEY("Debug", name.c_str(),
@@ -1629,6 +1636,30 @@ const MessageReceiver& message_receiver(Il2CppClass* klass, const std::string& n
 }
 
 }  // namespace
+
+// Unity delivers this in component order on each active GameObject, including disabled
+// components and DontDestroyOnLoad objects. Callbacks can change the component lists.
+void dispatch_on_level_was_loaded(int32_t build_index) {
+    std::vector<std::pair<int32_t, const MethodInfo*>> receivers;
+    for (Object* obj : objects_of_class_raw(ClassID::GameObject)) {
+        auto* go = static_cast<GameObject*>(obj);
+        if (!active_in_hierarchy_for_scripts(go) || go->destroying) continue;
+        for (Component* c : go->components) {
+            if (!c || c->class_id != ClassID::MonoBehaviour) continue;
+            auto* mb = static_cast<MonoBehaviour*>(c);
+            if (!listed_alive(mb) || mb->persistent_asset) continue;
+            if (const MethodInfo* method = messages_of(mb->managed_class).on_level_was_loaded)
+                receivers.emplace_back(mb->instance_id, method);
+        }
+    }
+    icalls::PhaseScope guard("LoadScene OnLevelWasLoaded");
+    for (auto [id, method] : receivers) {
+        MonoBehaviour* mb = live_mono_behaviour(id);
+        if (!active_script(mb)) continue;
+        void* args[] = {&build_index};
+        send(mb, method, "OnLevelWasLoaded", il2cpp::il2cpp_method_get_param_count(method) ? args : nullptr, true);
+    }
+}
 
 void log_no_receiver(const std::string& name) {
     // Unity's error, every time, on the Debug channel the game's own errors use.

@@ -1,8 +1,12 @@
 BEGIN scene-clock single
 Awake clock=original paused=0
 OnEnable clock=original paused=0
+OnLevelWasLoaded clock=original paused=0
+Clock enabled=0 index=1
 activeSceneChanged clock=zero paused=0
 sceneLoaded clock=zero paused=0
+persistent calls=1
 Start clock=zero paused=0
 Update clock=zero paused=0
+persistent resumed
 END
