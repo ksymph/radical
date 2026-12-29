@@ -10,9 +10,10 @@
 // directory (i64 offset, i64 size, u32 flags, path) of members inside the concatenated
 // uncompressed block stream.
 //
-// open_entry() returns an IFile over one member that decompresses blocks on demand through a
-// thread-safe, byte-bounded LRU block cache, so SerializedFile reads its metadata and objects
-// without inflating the whole bundle.
+// open_entry() returns an IFile over one member that decompresses compressed blocks on demand
+// through a thread-safe, byte-bounded LRU block cache (while uncompressed blocks stream directly
+// from the backing file without entering the LRU cache), so SerializedFile reads its metadata
+// and objects without inflating the whole bundle.
 // Status: uncompressed and LZ4/LZ4HC blocks are implemented; LZMA blocks return an error (needs a
 // decoder such as the public-domain LZMA SDK).
 #pragma once

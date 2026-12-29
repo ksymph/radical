@@ -100,19 +100,20 @@ bool decompress(uint32_t method, const uint8_t* src, size_t src_len, uint8_t* ds
 
 class EntryFile : public IFile {
 public:
-    EntryFile(std::shared_ptr<Bundle> b, uint64_t offset, uint64_t size)
-        : b_(std::move(b)), offset_(offset), size_(size) {}
+    EntryFile(std::shared_ptr<Bundle> b, uint64_t offset, uint64_t size, bool self_cached)
+        : b_(std::move(b)), offset_(offset), size_(size), self_cached_(self_cached) {}
     uint64_t size() const override { return size_; }
     bool read(uint64_t offset, void* dst, size_t len) override {
         if (offset > size_ || len > size_ - offset) return false;
         return b_->read_stream(offset_ + offset, dst, len);
     }
     bool concurrent_reads() const override { return true; }
-    bool self_cached() const override { return true; }
+    bool self_cached() const override { return self_cached_; }
 
 private:
     std::shared_ptr<Bundle> b_;
     uint64_t offset_, size_;
+    bool self_cached_;
 };
 
 // liblz4's block decoder intentionally does not reject a 0 match offset (it zero-fills 4 bytes
@@ -472,7 +473,14 @@ std::shared_ptr<Bundle> Bundle::open(std::shared_ptr<IFile> file, std::string* e
     if (!decompress(flags & kCompressionMask, packed.data(), packed.size(), info.data(), info.size(), error)) return nullptr;
 
     uint64_t data_at = (flags & kBlocksInfoAtEnd) ? r.pos() : info_at + info_compressed;
-    if (flags & kPaddingAtStart) data_at = (data_at + 15) & ~uint64_t(15);
+    if (flags & kPaddingAtStart) {
+        if (data_at > std::numeric_limits<uint64_t>::max() - 15) {
+            fail(error, "blocks run past end of file");
+            return nullptr;
+        }
+        data_at = (data_at + 15) & ~uint64_t(15);
+    }
+    if (data_at > f.size()) { fail(error, "blocks run past end of file"); return nullptr; }
 
     ByteReader ir(info.data(), info.size(), true);
     ir.skip(16);  // hash
@@ -486,7 +494,23 @@ std::shared_ptr<Bundle> Bundle::open(std::shared_ptr<IFile> file, std::string* e
         blk.uncompressed_size = ir.u32();
         blk.compressed_size = ir.u32();
         blk.flags = ir.u16();
-        if (blk.uncompressed_size > kMaxBlockUncompressed || blk.compressed_size > f.size()) {
+        const uint32_t method = blk.flags & kCompressionMask;
+        if (method == 0) {
+            if (blk.compressed_size != blk.uncompressed_size) {
+                fail(error, "uncompressed block size mismatch");
+                return nullptr;
+            }
+        } else {
+            if (blk.uncompressed_size > kMaxBlockUncompressed) {
+                fail(error, "block size out of range");
+                return nullptr;
+            }
+        }
+        if (file_off > f.size() || blk.compressed_size > f.size() - file_off) {
+            fail(error, "blocks run past end of file");
+            return nullptr;
+        }
+        if (blk.uncompressed_size > std::numeric_limits<uint64_t>::max() - stream_off) {
             fail(error, "block size out of range");
             return nullptr;
         }
@@ -496,7 +520,6 @@ std::shared_ptr<Bundle> Bundle::open(std::shared_ptr<IFile> file, std::string* e
         stream_off += blk.uncompressed_size;
         b->blocks_.push_back(blk);
     }
-    if (file_off > f.size()) { fail(error, "blocks run past end of file"); return nullptr; }
     b->stream_size_ = stream_off;
     int32_t nentries = ir.i32();
     if (!ir.ok() || nentries < 0 || static_cast<size_t>(nentries) > ir.remaining() / 21) { fail(error, "bad entry count"); return nullptr; }
@@ -631,6 +654,7 @@ const std::vector<uint8_t>* Bundle::load_block_locked(size_t index, size_t hint_
         for (size_t k = 1; k < target_blocks && index + k < nblocks; ++k) {
             const Block& b = blocks_[index + k];
             if (b.uncompressed_size == 0) break;
+            if ((b.flags & kCompressionMask) == 0) break;
             if (b.file_offset != next_file_off) break;
             if (cache_map_.find(index + k) != cache_map_.end()) break;
             if (b.compressed_size > kMaxCoalesceCompressedBytes - total_compressed) break;
@@ -741,15 +765,19 @@ bool Bundle::read_stream(uint64_t offset, void* dst, size_t len) {
         if (i >= blocks_.size()) return false;
         const Block& blk = blocks_[i];
         if (blk.uncompressed_size == 0) continue;
-        // Rolling demand hint so multi-block reads spanning > kMaxCoalesceBlocks keep coalescing
-        // every window even under small steady-state budgets where speculative read-ahead is off.
-        const size_t hint_end = std::min(end_block, i + kMaxCoalesceBlocks);
-        const std::vector<uint8_t>* data = load_block_locked(i, hint_end);
-        if (!data) return false;
-        uint64_t in = offset - blk.stream_offset;
-        size_t n = static_cast<size_t>(blk.uncompressed_size - in);
-        if (n > len) n = len;
-        std::memcpy(out, data->data() + in, n);
+        const uint64_t in = offset - blk.stream_offset;
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(len, uint64_t(blk.uncompressed_size) - in));
+        if ((blk.flags & kCompressionMask) == 0) {
+            // Stream uncompressed blocks directly from the backing file with zero LRU cache or scratch RAM.
+            if (!file_->read(blk.file_offset + in, out, n)) return false;
+        } else {
+            // Rolling demand hint so multi-block reads spanning > kMaxCoalesceBlocks keep coalescing
+            // every window even under small steady-state budgets where speculative read-ahead is off.
+            const size_t hint_end = std::min(end_block, i + kMaxCoalesceBlocks);
+            const std::vector<uint8_t>* data = load_block_locked(i, hint_end);
+            if (!data) return false;
+            std::memcpy(out, data->data() + in, n);
+        }
         out += n;
         offset += n;
         len -= n;
@@ -758,7 +786,27 @@ bool Bundle::read_stream(uint64_t offset, void* dst, size_t len) {
 }
 
 std::unique_ptr<IFile> Bundle::open_entry(const Entry& e) {
-    return std::unique_ptr<IFile>(new EntryFile(shared_from_this(), e.offset, e.size));
+    // Only entries backed by at least one compressed block enter Bundle::cache_lru_; purely
+    // uncompressed entries stream straight from file_->read(), so they must not bypass BlockCache.
+    bool has_compressed = false;
+    if (e.size > 0 && e.offset < stream_size_ && !blocks_.empty()) {
+        const uint64_t end_off = (e.size > stream_size_ - e.offset) ? stream_size_ : (e.offset + e.size);
+        size_t lo = 0, hi = blocks_.size();
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (blocks_[mid].stream_offset + blocks_[mid].uncompressed_size <= e.offset) lo = mid + 1;
+            else hi = mid;
+        }
+        for (size_t i = lo; i < blocks_.size() && blocks_[i].stream_offset < end_off; ++i) {
+            const Block& blk = blocks_[i];
+            if (blk.uncompressed_size == 0) continue;
+            if ((blk.flags & kCompressionMask) != 0) {
+                has_compressed = true;
+                break;
+            }
+        }
+    }
+    return std::unique_ptr<IFile>(new EntryFile(shared_from_this(), e.offset, e.size, has_compressed));
 }
 
 bool Bundle::compute_uncompressed_crc32(uint32_t& out_crc) {

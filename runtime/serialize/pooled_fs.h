@@ -1,8 +1,8 @@
-// A file system whose files share a few descriptors (fd_pool.h): the Vita's (io_vita.cpp), and the PC's under
-// RADICAL_IO_FD_CAP, which runs a game's loads through the same pool to see its reopens without a console.
+// A file system whose files share a capped pool of descriptors (fd_pool.h): used by default on both
+// the Vita (io_vita.cpp) and PC (io.cpp, staying well under Windows MSVCRT's 512-stream limit).
 //
 // Debug knobs, read once when the file system is made:
-// - RADICAL_IO_FD_CAP=N: the pool's budget (the Vita's default is in io_vita.cpp; on PC it turns the pool on).
+// - RADICAL_IO_FD_CAP=N: overrides the pool's budget (defaults in io_vita.cpp and io.cpp).
 // - RADICAL_IO_FD_LIMIT=N: a fake process limit. An open fails with the platform's EMFILE once N descriptors are open
 //   (the pool's and those reported through external_descriptor_opened), as a console does past its limit. With a
 //   cap above the limit, it shows the pool recovering from EMFILE.
@@ -63,8 +63,7 @@ private:
     FdPool pool_;
 };
 
-// The process's pooled file system, once default_file_system() made one (the Vita's always, the PC's under
-// RADICAL_IO_FD_CAP); null otherwise.
+// The process's pooled file system, once default_file_system() has initialized it; null before then.
 PooledFileSystem* pooled_file_system();
 void set_pooled_file_system(PooledFileSystem* fs);
 // The pool's counters in the log, if there is one (start-up's frames and the end of a run call it).

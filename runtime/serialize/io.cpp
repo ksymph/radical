@@ -71,8 +71,8 @@ std::unique_ptr<IFile> StdFileSystem::open(const std::string& path) {
 #ifndef __vita__
 namespace {
 
-// stdio files behind small-integer descriptors, for the pool (RADICAL_IO_FD_CAP): the loader's reads take the path
-// they take on the Vita, so a game's reopens can be counted on PC.
+// stdio files behind small-integer descriptors, for the PC descriptor pool: caps open FILE* handles
+// well below Windows MSVCRT's 512-stream limit and exercises the same pooling path as the Vita.
 class StdioDescriptors {
 public:
     static constexpr int kNotFound = -ENOENT;
@@ -105,11 +105,16 @@ public:
         return StdFile::tell_file(e->f);
     }
     int64_t pread(int fd, void* dst, size_t len, uint64_t offset) {
+        if (len == 0) return 0;
         Entry* e = entry(fd);
         std::lock_guard<platform::Mutex> lk(e->io);
         if (!StdFile::seek_file(e->f, offset, SEEK_SET)) return -1;
         size_t n = std::fread(dst, 1, len, e->f);
-        return n ? int64_t(n) : -1;
+        if (n == 0) {
+            std::clearerr(e->f);
+            return -1;
+        }
+        return int64_t(n);
     }
 
 private:
@@ -125,23 +130,35 @@ private:
     std::vector<std::unique_ptr<Entry>> files_;  // stable addresses
 };
 
+// Windows MSVCRT caps stdio FILE* streams at 512 per process; keeping the loader's pool at 256
+// leaves headroom for logs, shaders, and managed FileStreams while transparently supporting
+// hundreds of simultaneously mounted AssetBundles. RADICAL_IO_FD_CAP overrides the budget.
+constexpr size_t kDefaultPcFdCap = 256;
+
 IFileSystem* make_default_file_system() {
-    const size_t cap = env_count("RADICAL_IO_FD_CAP");
-    if (!cap) return new StdFileSystem;
-    static StdioDescriptors d;
+    const size_t forced = env_count("RADICAL_IO_FD_CAP");
+    const size_t cap = forced ? forced : kDefaultPcFdCap;
+    const size_t limit = env_count("RADICAL_IO_FD_LIMIT");
+    // Immortal heap allocation matching PooledFileSystem so static destructors (e.g. AssetDatabase)
+    // closing PooledFiles at process exit never touch a destroyed StdioDescriptors.
+    auto* d = new StdioDescriptors();
     DescriptorOps ops;
-    ops.open = [](const std::string& p) { return d.open(p); };
-    ops.close = [](int fd) { d.close(fd); };
-    ops.size = [](int fd) { return d.size(fd); };
-    ops.pread = [](int fd, void* dst, size_t len, uint64_t off) { return d.pread(fd, dst, len, off); };
+    ops.open = [d](const std::string& p) { return d->open(p); };
+    ops.close = [d](int fd) { d->close(fd); };
+    ops.size = [d](int fd) { return d->size(fd); };
+    ops.pread = [d](int fd, void* dst, size_t len, uint64_t off) { return d->pread(fd, dst, len, off); };
     ops.not_found = StdioDescriptors::kNotFound;
     ops.too_many = StdioDescriptors::kTooMany;
-    const size_t limit = env_count("RADICAL_IO_FD_LIMIT");
     auto* fs = new PooledFileSystem(cap, limit, std::move(ops));
     set_pooled_file_system(fs);
-    if (limit) RLOG("io", "the loader's files share %zu descriptors (RADICAL_IO_FD_CAP), opens fail past %zu "
-                    "(RADICAL_IO_FD_LIMIT)", cap, limit);
-    else RLOG("io", "the loader's files share %zu descriptors (RADICAL_IO_FD_CAP)", cap);
+    if (forced || limit) {
+        if (limit) {
+            RLOG("io", "the loader's files share %zu descriptors%s, opens fail past %zu (RADICAL_IO_FD_LIMIT)",
+                 cap, forced ? " (RADICAL_IO_FD_CAP)" : "", limit);
+        } else {
+            RLOG("io", "the loader's files share %zu descriptors (RADICAL_IO_FD_CAP)", cap);
+        }
+    }
     return fs;
 }
 

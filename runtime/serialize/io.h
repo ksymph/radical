@@ -34,14 +34,14 @@ public:
     virtual std::unique_ptr<IFile> open(const std::string& path) = 0;
 };
 
-// stdio-backed file system, the default on PC. Paths are passed to fopen as UTF-8.
+// stdio-backed file system (unpooled). Paths are passed to fopen as UTF-8.
 class StdFileSystem : public IFileSystem {
 public:
     std::unique_ptr<IFile> open(const std::string& path) override;
 };
 
-// The platform's own file system, for the engine's reads of the game's data: StdFileSystem on
-// PC, sceIo on the Vita (io_vita.cpp: positioned reads with 64-bit offsets, no stdio buffer).
+// The platform's own file system, for the engine's reads of the game's data: pooled stdio on
+// PC (io.cpp), sceIo on the Vita (io_vita.cpp: positioned reads with 64-bit offsets, no stdio buffer).
 IFileSystem& default_file_system();
 
 #ifdef __vita__
