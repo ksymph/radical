@@ -11,16 +11,16 @@ Missing passes draw nothing on Vita and log `drawn with no Cg program: <shader> 
 ## Preparing shaders: first launch vs local precompilation
 
 Choose one of `--first-launch-shaders`, `--precompile-shaders`, or `--vita-shader-cache <dir>` (without any, shaders compile on demand on Vita):
-- **First-launch preparation (`--first-launch-shaders`, for public/web releases):** Packs `app0:cg-jobs.bin` (`--export-cg-jobs` RCGJ bundle; no build-time Cg compiler needed). On first launch, up to 3 Vita workers (`RADICAL_SHADER_WORKERS=1..3`, 1 MiB stack each) deduplicate identical `(stage, source, referenced defines)` groups, checkpoint to `ux0:data/radical-game/<TITLE_ID>/shader-cache/ready.bin.partial` every 24 compiles, and atomically publish validated `ready.bin` while animating a 30 Hz progress screen. For private-mirror release workflows, build on a trusted self-hosted runner on protected tags, reject precompiled `shader-cache.bin` in public bundles, and instruct players to install `libshacccg.suprx`.
+- **First-launch preparation (`--first-launch-shaders`, for public/web releases):** Packs `app0:cg-jobs.bin` without a build-time Cg compiler. The PC packager uses `--export-launch-jobs` to write RCGJ v2. It stores each source once and maps equivalent shader keys to a single compilation job. The Vita reader also accepts v1 bundles from older builders. Keep the launch bundle, cache and checkpoint each below 32 MiB. On first launch, up to 3 Vita workers (`RADICAL_SHADER_WORKERS=1..3`, 1 MiB stack each) deduplicate identical `(stage, source, referenced defines)` groups, checkpoint to `ux0:data/radical-game/<TITLE_ID>/shader-cache/ready.bin.partial` every 24 compiles, and atomically publish validated `ready.bin` while animating a 30 Hz progress screen. For private-mirror release workflows, build on a trusted self-hosted runner on protected tags, reject precompiled `shader-cache.bin` in public bundles, and instruct players to install `libshacccg.suprx`.
 - **Local precompilation (`--precompile-shaders` / `tools/recovered/precompile_shaders.py`):** Runs `radical.exe --export-cg-jobs`, compiles via optional local `psp2cgc` (`RADICAL_PSP2CGC` / `local.json` `psp2cgc` / `PATH`, `--precompile-backend`) or falls back to Vita3K (`vita_emu.sh --probes --cg-jobs`), validates every blob with `gxm::validate_gxp()`, and packs `app0:shader-cache.bin`. Never run bulk shader compilation sweeps on a real console (`AGENTS.md`).
 
 ## `cg-programs.txt` manifest format
 
-UTF-8 (CRLF normalized to LF), `#` comments, max 1 MiB / 4096 programs, max 256 KiB per `.cg` file:
+Use UTF-8 (CRLF normalized to LF) and `#` for comments. The manifest can contain up to 4096 programs in 1 MiB. Each `.cg` file can be up to 256 KiB. Replace `<TAB>` with a tab, as in [T2D's manifest](https://github.com/xob0t/t2d-radical/blob/main/recovered/cg/cg-programs.txt).
 
 ```text
 radical-cg-programs 1
-program<TAB>Unlit/CRTShader<TAB>0<TAB>-<TAB>crt.vert.cg<TAB>crt.frag.cg
+program<TAB>Custom/Tint<TAB>0<TAB>-<TAB>sprite.vert.cg<TAB>tint.frag.cg
 program<TAB>Custom/Water<TAB>0<TAB>WAVES_ON FOAM<TAB>water.vert.cg<TAB>water-foam.frag.cg
 program<TAB>Custom/Screen<TAB>0<TAB>-<TAB>sprite.vert.cg<TAB>screen.frag.cg<TAB>blend=OneMinusDstColor:One blend_alpha=Zero:One
 ```
@@ -44,7 +44,8 @@ Clean-room implementations matching Unity's documented shader semantics (no TMP 
 | `UI/Default`, `UI/DefaultETC1`, `TextMeshPro/Sprite` | `_ClipRect` softness, `UNITY_UI_ALPHACLIP`, premultiplied (`TextMeshPro/Sprite` straight alpha) |
 | `TextMeshPro/Mobile/Distance Field`, `TextMeshPro/Distance Field` (+ `SSD`) | Face/outline/underlay/glow SDF (`BEVEL_ON` omits bevel); Unity 6 TMP mesh UV layout |
 | `Legacy Shaders/Particles/*`, `Mobile/Particles/*`, `GUI/Text Shader`, `Unlit/*` | Alpha Blended, Additive, Additive Soft, Premultiply, Unlit Texture/Transparent/Cutout/Color |
-| `Hidden/BlitCopy`, `Hidden/Internal-Colored` | Pinned sources (digest referenced by T2D texture pack) |
+| `Hidden/BlitCopy` | Keep the source stable. [Texture packs](texture-pack.md) can pin its Cg digest, as in [T2D's pass declarations](https://github.com/xob0t/t2d-radical/blob/main/docs/atlas-repack.md). |
+| `Hidden/Internal-Colored` | Vertex colour multiplied by `_Color` when present. `cg_programs_test` pins both shader source digests. |
 | `Hidden/PostProcessing/Uber` | `VIGNETTE` + `FINALPASS` + passthrough subset (`allowed_keywords`; excludes bloom/grading/grain/distort/CA) |
 
 Not yet built in: `multi_compile_fog`, `SOFTPARTICLES_ON`, instancing, TMP bevel, linear colour space, `Particles/Standard Unlit`, `TextMeshPro/Bitmap`.

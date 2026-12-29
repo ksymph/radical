@@ -7,6 +7,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -70,6 +72,10 @@ struct CgCompileJob {
     std::string label;
     std::string source;
     std::vector<std::string> defines;
+
+    // A decoded launch bundle owns just one copy of each source, shared across its variants.
+    std::shared_ptr<const std::string> shared_source{};
+    const std::string& text() const { return shared_source ? *shared_source : source; }
 };
 
 // Members share a compiler result, but each keeps its original key in the final pack.
@@ -96,9 +102,15 @@ const CgCompileJob& legacy_shadow_depth_fragment_job();
 const CgCompileJob& legacy_shadow_cutout_vertex_job();
 const CgCompileJob& legacy_shadow_cutout_fragment_job();
 
-// Binary job bundle (magic "RCGJ", version 1).
+// RCGJ v1 carries independent jobs for offline compilers. First launch also accepts v2,
+// which stores a source table and one compile per group, with the other cache keys as aliases.
+constexpr size_t kLaunchFileLimit = 32u << 20;
+using LaunchAliases = std::map<uint64_t, uint64_t>;
+std::vector<uint8_t> encode_launch_jobs(const std::vector<CgCompileJob>& jobs);
+uint64_t launch_key(const LaunchAliases& aliases, uint64_t key);
 std::vector<uint8_t> encode_cg_jobs(const std::vector<CgCompileJob>& jobs);
-bool decode_cg_jobs(const uint8_t* data, size_t size, std::vector<CgCompileJob>& out, std::string& why);
+bool decode_cg_jobs(const uint8_t* data, size_t size, std::vector<CgCompileJob>& out, std::string& why,
+                    LaunchAliases* aliases = nullptr);
 
 // Single-file pre-compiled GXP cache pack (magic "RGXP", version 1): stores many RGXC entries in
 // one file (app0:shader-cache.bin) so Vita PFS startup and VPK installation avoid hundreds of

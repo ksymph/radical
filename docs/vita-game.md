@@ -2,6 +2,8 @@
 
 Builds, packages, runs, and profiles a game pack ([game-pack.md](game-pack.md)) for PS Vita (Vita3K and real consoles) using `dn2cpp` — Radical's only ARMv7 AOT backend (`build.py --arch armv7` refuses `--backend il2cpp`, `vita_target: 10`).
 
+See the [Vita port guide](port-vita.md) for template setup, shared data staging and device testing.
+
 ## Before building
 
 For a command-line VPK build, configure [your Linux Docker host](local-config.md#set-up-a-vita-build-host). The default `--arch armv7` pipeline runs the remote `vpk` stage after generating the local package. To stop at the package without a build host, request the local stages explicitly. Use the same port options when continuing the build.
@@ -36,6 +38,12 @@ python -I -B tools/spikes.py <run folder> [--window FIRST-LAST] [--ms 33] [--fra
 
 Staged game data must exist at `vita.data` (`ux0:radical-data/<game>/Data`; schemas in `<game>/typetrees` or `ux0:radical-data/typetrees`, or `;`-separated `schemas`). `RADICAL_DATA`/`RADICAL_SCHEMAS` and `vita_emu.sh --stage-request <file> --stage-lock <name>` support atomic immutable versioned staging via `.hold` flocks.
 
+## App version
+
+Native `vpk` builds and browser builders use the **port's release tag** for `sce_sys/param.sfo` field `APP_VER`. The PC game's build ID stays separate. The [Katana ZERO convention](https://github.com/xob0t/katana-zero-vita/blob/main/loader/CMakeLists.txt) maps `v1.7.2` to `01.72` and `v1.7` to `01.70`. Each component must be a single digit. A checkout without a usable tag defaults to `01.00`.
+
+The native build reads Git history from the pack directory and records `vita_build.app_ver` in the VPK provenance. Commits since a tag and local changes retain that tag's app version. Fetch port history and tags before building a release. When invoking CMake directly, pass `-DRADICAL_VITA_APP_VER=01.72` with the appropriate value.
+
 ## Safe VPK, heap, and host (`hosts/vita/game_main.cpp`)
 
 - **Safe extended-memory eboot:** Built without `UNSAFE` so the kernel grants `SCE_KERNEL_THREAD_ATTR_VM`; `ATTRIBUTE2=12` (+109 MiB user RAM). `--wrap=sceKernelCreateThread` adds `ATTR_VM` + 256 KiB min stack; engine workers use `platform::NativeThread` (`__real_sceKernelCreateThread`).
@@ -66,7 +74,7 @@ Cross-platform overrides (`RADICAL_VSYNC`, `RADICAL_RENDER_SCALE`, `RADICAL_SKIN
 - **ARM thunks (`stubs_arm.S`):** 16,384 stub + counting thunks. Implemented icalls bind directly on Vita by default (`RADICAL_ICALL_COUNT=1` enables counting).
 - **Packed relocations (`tools/vita/relpack/`):** Drops invariant same-segment PC-relative relocs, encodes ABS32 in formats 6–9, pairs MOVW/MOVT in format 3, verified under both real hardware and Vita3K loader models (`verify.py`).
 - **Audio on Vita (`runtime/audio/`):** Zero main-thread I/O on `Play*`; background streamer/loader/priming (`RADICAL_AUDIO_PRIME=0`, `RADICAL_AUDIO_TRACE=1`, `RADICAL_AUDIO_STARTS=1`) sleep on `WakeSignal` (kernel sema, never `condition_variable::wait_for`); 1024-frame `sceAudioOut` grains match the mixer DSP block; bus reverbs default off on Vita (`RADICAL_AUDIO_REVERB=full|off`).
+- **[Web VPK builder](web-builder.md) (`tools/web-builder/`, APIs `web_site: 1` and `web_builder: 6`):** `export_base.py`, `zip_stream.js`, `worker_helpers.js`, `trp.py`, `livearea.py`, and optional AES-256-GCM `base_crypto.{py,js}` (key derived from user game files via HMAC+HKDF).
 - **Frozen subsystems (`AGENTS.md`, bug-fix only):**
   - **The texture pack (`LoadImage`):** `texture_pack`, `texture_pack_sha256`, `texture_budget` (`auto` default), `texture_reserve` (`16`), `texture_preload` (`32`), `texture_slow` (`64`) ([texture-pack.md](texture-pack.md)).
   - **Trophies (`runtime/core/trophy_vita.cpp`):** `SceNpTrophy` via `TROPHY.TRP` (needs `NoTrpDrm` on hardware; never call `sceNpInit`; `RADICAL_TROPHIES=0`, `RADICAL_TROPHY_SETUP_TIMEOUT` default 15 s).
-  - **Web VPK builder (`tools/web-builder/`, API `web_builder: 6`):** `export_base.py`, `zip_stream.js`, `worker_helpers.js`, `trp.py`, `livearea.py`, and optional AES-256-GCM `base_crypto.{py,js}` (key derived from user game files via HMAC+HKDF).

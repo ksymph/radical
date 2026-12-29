@@ -33,6 +33,14 @@ Use your branch's merge-base with `origin/main` (`--tier smoke` while iterating)
 
 Include the gate table, route rationale, and any expected DIFFs in the PR. A reduced Colab result cannot establish rendering parity. Without an active integration batch runner, retain full gates for behaviour changes.
 
+## Engine fixes from ports
+
+Open shared fixes against [xob0t/radical](https://github.com/xob0t/radical) on `main`. Keep game-specific changes in the port and cross-link related PRs. Give reviewers a way to reproduce the bug without owning the game.
+
+Reduce the first difference to a small test with synthetic inputs. For a Unity behavior difference, add a [conformance probe](conformance.md#adding-a-probe) with a Unity-recorded golden. For a device-only issue, a small hardware probe with expected readings may be the clearest demonstration.
+
+Include the command to run the test, any prerequisites, and what failed before the fix and passed afterward. Report the [relevant gate results](#pr-policy) and any coverage gaps. The port's gameplay observations can help explain the impact.
+
 ## Checks without game runs
 
 - **Vita check (`--vita on|off`):** Runs each game's `vita.build` stages through `dn2cpp` ARMv7 transpile (`recover repair link il2cpp`, never `vpk`) in `gate-src`. Runs in `full`, and in `tooling`/`smoke`/`fast` when GameAssembly inputs or the `dn2cpp` pin change (cached under `<cache>/vita/<game>/<key>.json`).
@@ -69,11 +77,16 @@ python -I tools/gate/batch.py --status                         # check before me
 | `fast` | Short gameplay/check routes per registered game. |
 | `full` | Tool tests, all Vita checks, and all full-length routes across registered games. |
 
-## Adding a game (`tools/gate/games.json` or local `gate.games`)
+## Adding a game
+
+Commit `gate.json` at the port root. The gate discovers sibling checkouts named `<game>-radical` beside Radical's main checkout. Set `gate.ports.<game>` for another checkout location. Keep only trusted ports here because the gate runs their build commands and route checks.
+
+The manifest comes from the same commit as the build (HEAD by default). Use `--list` to inspect registered routes or `--games mygame --port-ref mygame=<ref> --list` for a particular revision. Discovery skips ports without manifests. Explicit selection requires a manifest or a private definition. Integration batches stop if a previously checked port disappears.
+
+Local `gate.games.<game>` settings override individual top-level fields. A complete private entry with `routes` serves as a fallback for ports without a manifest. Once the port publishes a manifest, the gate keeps the private install location and checkout settings and uses the port's routes and build commands.
 
 ```json
-"mygame": {
-  "port": "mygame-radical",
+{
   "game_install": {"pack": "recovered/game-pack.json"},
   "runtime": {
     "kind": "dn2cpp",
@@ -89,7 +102,11 @@ python -I tools/gate/batch.py --status                         # check before me
 }
 ```
 
-Optional keys: `runtime.staged` (`[{"env", "path", "optional"}]`), `runtime.keep`, `runtime.colab_linked`, `runtime.kind: "prebuilt"` (`game_assembly` + `il2cpp_data`), `death` prefix, `colab`, `gpu_cost` (`{"env", "budget_ms"}` or `false`), `vita` (`{"build", "build_env"}`), and per-route `death`, `expect` (required trace substrings), `calls_allow`, `args`, `shot_dirs`. Verify determinism of new routes with `--replay 3`.
+- `features` selects optional PC engine components from `physics3d` and `navmesh`. Each distinct set gets its own CMake directory, executable and run cache keys. Reports name the selected features per local game. The default enables neither.
+- `game_install.env` names an opt-in environment variable. A local `game_install.path` takes precedence. Use `{install}` in build commands to pass the same directory to the port.
+- For dn2cpp builds, list port-generated schemas and any Python route checker and its dependencies in `runtime.keep`. Set `runtime.schemas` to the retained schema directory (`--schemas` overrides it) and the route's `check` to the retained script. The gate invokes the script with `--check <run-work-directory>` after a successful exit. A failed check fails the route and prevents caching.
+
+Other optional keys include `runtime.staged` (`[{"env", "path", "optional"}]`), `runtime.colab_linked`, `runtime.kind: "prebuilt"` (`game_assembly` + `il2cpp_data`), `death` prefix, `colab`, `gpu_cost` (`{"env", "budget_ms"}` or `false`), `vita` (`{"build", "build_env"}`), and per-route `death`, `expect` (required trace substrings), `calls_allow`, `args`, `shot_dirs`. Verify determinism of new routes with `--replay 3`.
 
 ## Local config
 

@@ -1276,15 +1276,10 @@ class Screen(Quick):
 
     def test_off_by_default(self):
         seen, c = self._run()
-        self.assertIn(f"env {run.SCREEN_OFF_ENV}\n", seen["run.txt"])
+        self.assertNotIn("RADICAL_VITA_SCREEN", seen["run.txt"])  # panel off replaces the engine shim
         self.assertFalse(seen["rested"])  # not while the game runs
         self.assertEqual(c.commands[-1], "rest")  # after it, also after run.txt is gone
         self.assertNotIn("ux0:data/radical-game/DEMO00001/run.txt", c.files)
-
-    def test_env_wins_over_the_default(self):
-        seen, _ = self._run(env=["RADICAL_VITA_SCREEN=on"])
-        lines = seen["run.txt"].splitlines()
-        self.assertLess(lines.index(f"env {run.SCREEN_OFF_ENV}"), lines.index("env RADICAL_VITA_SCREEN=on"))
 
     def test_on(self):
         seen, _ = self._run(screen="on")
@@ -1295,18 +1290,46 @@ class Screen(Quick):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 run.main(["--host", HOST, what, "--vpk", "x", "--out", "y", "--screen", "dim"])
 
-    def test_console_rest(self):
+    def test_console_rest_and_awake_panel(self):
+        help_with_panel = "Command\t\tDescription\nhelp\t\tDisplay\nnosleep\t\tControl\npanel\t\tPanel\nscreen\t\tScreen\n"
+        help_legacy = "Command\t\tDescription\nhelp\t\tDisplay\nnosleep\t\tControl\nscreen\t\tScreen\n"
         with mock.patch.object(device, "require_lock", return_value=None), \
                 mock.patch.object(device, "check_fallback", return_value=None):
             with self.assertRaises(ValueError):
                 device.Console(HOST, screen="dim")
+
             sent = []
             off = device.Console(HOST)
             on = device.Console(HOST, screen="on")
             for con in (off, on):
-                con.cmd = lambda chain, timeout=10, con=con: sent.append((con.screen, chain))
+                con.cmd = lambda chain, timeout=10, con=con: (
+                    help_with_panel if chain == "help" else (sent.append((con.screen, chain)) or "")
+                )
+                con.awake()
+                con.keep_awake()
                 con.rest()
-            self.assertEqual(sent, [("off", "nosleep on; screen off")])
+            self.assertEqual(sent, [
+                ("off", "nosleep on; screen on; wait 500ms; panel off"),
+                ("off", "nosleep on"),
+                ("off", "nosleep on; panel off"),
+                ("on", "nosleep on; screen on; panel on"),
+                ("on", "nosleep on; screen on"),
+            ])
+
+            # Legacy vitacompanion without `panel` falls back to `screen on` / `screen off`.
+            legacy_sent = []
+            legacy = device.Console(HOST)
+            legacy.cmd = lambda chain, timeout=10: (
+                help_legacy if chain == "help" else (legacy_sent.append(chain) or "")
+            )
+            legacy.awake()
+            legacy.keep_awake()
+            legacy.rest()
+            self.assertEqual(legacy_sent, [
+                "nosleep on; screen on",
+                "nosleep on; screen on",
+                "nosleep on; screen off",
+            ])
 
             def broken(chain, timeout=10):
                 raise OSError("no route")
@@ -1324,18 +1347,106 @@ class Screen(Quick):
         device.refuse_shell_screenshot("nosleep on; screen on")  # everything else goes through
 
     def test_agent_rests_after_its_answer(self):
+        help_with_panel = "Command\t\tDescription\nhelp\t\tDisplay\npanel\t\tPanel\nscreen\t\tScreen\n"
         with mock.patch.object(device, "require_lock", return_value=None), \
                 mock.patch.object(device, "check_fallback", return_value=None):
             con = device.Console(HOST)
         sent = []
-        con.cmd = lambda chain, timeout=10: sent.append(chain) or ""
+        con.cmd = lambda chain, timeout=10: (
+            help_with_panel if chain == "help" else (sent.append(chain) or "")
+        )
         con.ensure_agent = lambda: None
         con.mkdirs = con.remove = con.put_bytes = lambda *a, **k: None
         con._agent_answer = mock.Mock(side_effect=device.Failed("no answer"))
         with mock.patch.object(device.time, "sleep"), self.assertRaises(device.Failed):
             con.agent(["df ux0:"])
-        self.assertEqual(sent[-1], "nosleep on; screen off")
-        self.assertIn("nosleep on; screen on", sent)  # the agent runs only while the display is on
+        self.assertEqual(sent[-1], "nosleep on; panel off")
+        self.assertIn("nosleep on; screen on; wait 500ms; panel off", sent)
+
+    def test_stock_vitacompanion_capabilities_and_fallbacks(self):
+        stock_help = (
+            "Command\t\tDescription\n"
+            "help\t\tDisplay this help screen\n"
+            "launch\t\tLaunch an app\n"
+            "nosleep\t\tControl sleep\n"
+            "panel\t\tPanel\n"
+            "promote\t\tPromote dir\n"
+            "quit\t\tQuit app\n"
+            "screen\t\tScreen\n"
+        )
+        cmds = device.parse_help_commands(stock_help)
+        self.assertEqual(cmds, frozenset({"help", "launch", "nosleep", "panel", "promote", "quit", "screen"}))
+
+        with mock.patch.object(device, "require_lock", return_value=None), \
+                mock.patch.object(device, "check_fallback", return_value=None):
+            con = device.Console(HOST)
+        sent = []
+        uploaded = {}
+        removed_trees = []
+
+        def fake_cmd(chain, timeout=10):
+            sent.append(chain)
+            if chain == "help":
+                return stock_help
+            if chain == "quit all":
+                return "Apps quit."
+            if chain.startswith("promote "):
+                return "Promoted."
+            return ""
+
+        con.cmd = fake_cmd
+        con.listing = lambda p: []
+        con.mkdirs = lambda p: None
+        con.put_bytes = lambda data, path: uploaded.__setitem__(path, data)
+        con.remove_tree = lambda p: removed_trees.append(p)
+        con.check_lock = lambda: None
+
+        self.assertTrue(con.has_cmd("panel"))
+        self.assertFalse(con.has_cmd("perf"))
+        self.assertFalse(con.has_cmd("install"))
+        self.assertIsNone(device.app_status(con))
+        with mock.patch.object(device.time, "sleep"), contextlib.redirect_stdout(io.StringIO()):
+            device.require_idle(con)
+        self.assertNotIn("perf", sent)
+
+        vpk = self.dir / "stock.vpk"
+        make_vpk(vpk, "DEMO00001", ["data ux0:radical-data/demo/Data"])
+        with contextlib.redirect_stdout(io.StringIO()):
+            reply = con.install(str(vpk))
+        self.assertEqual(reply, "Promoted.")
+        self.assertTrue(any(p.endswith("/radical-game.txt") for p in uploaded))
+        self.assertTrue(any(p.endswith("/sce_sys/param.sfo") for p in uploaded))
+        self.assertEqual(len(removed_trees), 1)
+
+    def test_usb_host_routes_through_usb_transport(self):
+        import types
+        fake_usb = mock.MagicMock()
+        fake_usb.command.side_effect = lambda chain, timeout=20: (
+            "Command\t\tDescription\nhelp\t\tHelp\ninstall\t\tInstall\npanel\t\tPanel\n"
+            if chain == "help" else "Installed DEMO00001."
+        )
+        fake_usb.get_bytes.return_value = b"hello"
+        fake_usb.stat.return_value = (False, 5)
+        fake_usb.listing.return_value = [("a.txt", False, 5)]
+        fake_mod = types.SimpleNamespace(Vita=mock.Mock(return_value=fake_usb))
+
+        with mock.patch.object(device, "require_lock", return_value=None), \
+                mock.patch.object(device, "check_fallback", return_value=None), \
+                mock.patch.object(device, "_usb_transport", return_value=fake_mod):
+            con = device.Console("usb:COM4")
+            self.assertTrue(con.is_usb)
+            self.assertEqual(con.get("ux0:data/a.txt"), b"hello")
+            self.assertEqual(con.size("ux0:data/a.txt"), 5)
+            self.assertEqual(con.listing("ux0:data"), [("a.txt", False, 5)])
+            vpk = self.dir / "usb.vpk"
+            make_vpk(vpk, "DEMO00001", ["data ux0:radical-data/demo/Data"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                reply = con.install(str(vpk))
+            self.assertEqual(reply, "Installed DEMO00001.")
+            fake_usb.put_file.assert_called_once()
+            fake_mod.Vita.assert_called_once_with("COM4")
+            con.close()
+            fake_usb.close.assert_called_once()
 
 
 class SizedFakeConsole(FakeConsole):
@@ -1394,6 +1505,135 @@ class SizedFakeConsole(FakeConsole):
         self.files[f"{app_dir}/sce_sys/package/head.bin"] = b"HEAD" * 8
         self.files[f"{app_dir}/sce_sys/package/work.bin"] = b"WORK" * 8
         return "Installed"
+
+
+class Staging(Quick):
+    """Exercise the same staging path as a port, including the journal and a resumed FTP upload."""
+    DEST = "ux0:radical-data/game/Data"
+
+    def setUp(self):
+        super().setUp()
+        spec = importlib.util.spec_from_file_location("vita_staging", TOOLS.parent / "vita/vita_staging.py")
+        self.stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.stage)
+        self.stage.console_device = lambda: device
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "file"
+        self.path.write_bytes(b"abc")
+        self.files = [(self.path, "sub/file")]
+        self.c = SizedFakeConsole()
+
+    def test_probe_is_read_only(self):
+        with mock.patch.object(device, "Console", return_value=self.c) as connect:
+            parts = [(self.files, self.DEST)]
+            self.stage.console_stage(HOST, parts, owner=OWNER, dry_run=True)
+            connect.assert_not_called()
+            self.stage.console_stage(HOST, parts, owner=OWNER, dry_run=True, probe=True)
+            connect.assert_called_once_with(HOST)
+            self.assertFalse(self.c.puts)
+            self.assertFalse(self.c.commands)
+            self.assertEqual(self.c.closed, 1)
+
+    def test_verify_and_repair_resumed_upload(self):
+        c = self.c
+        m = self.stage.manifest(self.files)
+        tmp = f"{self.DEST}.v-{m['digest'][:16]}.tmp-console"
+        c.put_bytes(b"bad", f"{tmp}/sub/file")  # same size, must re-send after hashing
+        c.put_bytes(b"old", f"{tmp}/extra")
+        c.puts.clear()
+        c.df = mock.Mock(return_value=(2**30, 2**30, "fake"))
+        c.put = lambda src, dst, blocksize: c.put_bytes(src.read_bytes(), dst)
+
+        def hashes(folder, seconds):
+            items = {k[len(folder) + 1:]: (len(v), hashlib.sha256(v).hexdigest())
+                     for k, v in c.under(folder).items()}
+            return items, None, 1
+
+        c.hash = mock.Mock(side_effect=hashes)
+        self.stage.console_send(c, self.files, self.DEST, False, owner=OWNER)
+        self.assertEqual(c.hash.call_count, 2)
+        self.assertEqual(c.puts.count(f"{tmp}/sub/file"), 1)
+        self.assertEqual(c.files[f"{self.DEST}/sub/file"], b"abc")
+        self.assertNotIn(f"{self.DEST}/extra", c.files)
+        self.assertEqual(c.files[f"{self.DEST}/{RECORD}"], (m["digest"] + "\n").encode())
+        self.assertEqual(c.files[f"{self.DEST}/{device.OWNER_FILE}"], device.owner_marker(OWNER, m["digest"]))
+        c.puts.clear()
+        self.stage.console_send(c, self.files, self.DEST, False, owner=OWNER)
+        self.assertFalse(c.puts)
+
+    def test_manifest_and_host_verification(self):
+        m = self.stage.manifest(self.files)
+        sha = hashlib.sha256(b"abc").hexdigest()
+        self.assertEqual(m["digest"], hashlib.sha256(b"sub/file\x003\x00" + sha.encode() + b"\n").hexdigest())
+        for name in ("../file", "/file", "a//file", RECORD, self.stage.MANIFEST, "sub/file"):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.stage.manifest(self.files + [(self.path, name)])
+        with self.assertRaises(SystemExit):
+            self.stage.manifest(self.files, {"sub/file": "0" * 64})
+        folder = self.path.parent / "test"
+        (folder / "sub").mkdir(parents=True)
+        copy = folder / "sub/file"
+        copy.write_bytes(b"abc")
+        (folder / self.stage.MANIFEST).write_text(json.dumps(m), encoding="utf-8")
+        scope = {}
+        exec(self.stage.VERIFY_FN, scope)
+        self.assertIsNone(scope["verify"](folder))
+        self.assertIn("digest", scope["verify"](folder, "0" * 64))
+        copy.write_bytes(b"xyz")
+        self.assertIn("sub/file", scope["verify"](folder))
+
+    def test_host_upload_formats(self):
+        import shlex
+        import subprocess
+        import tarfile
+        m = self.stage.manifest(self.files)
+        for compress in (True, False):
+            with self.subTest(compress=compress):
+                archive = self.path.parent / "upload.tar"
+                proc = mock.Mock(stdin=archive.open("wb"))
+                proc.wait.return_value = 0
+                with mock.patch.object(subprocess, "Popen", return_value=proc), \
+                        mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0)) as verify:
+                    self.stage.upload(HOST, self.files, m, "/test/upload", compress=compress)
+                command = shlex.split(verify.call_args.args[0][-1])
+                self.assertEqual(command, ["python3", "-c", self.stage.VERIFY, "/test/upload", m["digest"]])
+                with tarfile.open(archive, "r:gz" if compress else "r:") as tar:
+                    self.assertEqual(tar.getnames(), ["sub/file", self.stage.MANIFEST])
+                    self.assertEqual(tar.extractfile("sub/file").read(), b"abc")
+                    self.assertEqual(json.load(tar.extractfile(self.stage.MANIFEST)), m)
+
+    def test_file_lost_during_upload_cleans_only_temporary_copy(self):
+        import subprocess
+        m = self.stage.manifest(self.files)
+        self.path.unlink()
+        proc = mock.Mock(stdin=io.BytesIO())
+        with mock.patch.object(subprocess, "Popen", return_value=proc), mock.patch.object(self.stage, "ssh") as ssh:
+            with self.assertRaises(FileNotFoundError):
+                self.stage.upload(HOST, self.files, m, "/test/upload")
+        self.assertTrue(proc.stdin.closed)
+        proc.wait.assert_called_once()
+        ssh.assert_called_once_with(HOST, "rm -rf -- /test/upload", check=False)
+
+    def test_host_request_and_lock(self):
+        import shlex
+        root = "/test/ux0/radical-data"
+        host = self.stage.Host(HOST, root + "/game", "/test/locks/game.lock")
+        entries = [{"key": key, "dest": f"{root}/game/{key}", "digest": "1" * 64, "tmp": ""}
+                   for key in ("data", "schemas")]
+        command = shlex.split(host.publish_command(entries))
+        self.assertIn(host.lock, command)
+        self.assertEqual(command[-2], self.stage.PUBLISH)
+        payload = json.loads(command[-1])
+        self.assertEqual(payload["root"], root)
+        self.assertEqual(payload["request"], root + "/game/stage.request")
+        self.assertEqual(payload["entries"], entries)
+        for dest in (root + "/other/Data", root + "/game/../Data"):
+            with self.assertRaises(SystemExit):
+                host.publish_command([dict(entries[0], dest=dest), entries[1]])
+        with self.assertRaises(SystemExit):
+            host.publish_command([dict(entries[0], tmp=entries[0]["dest"] + ".v-" + "1" * 16 + ".tmp-../bad"),
+                                  entries[1]])
 
 
 def put_staged_data(c, data_dir, stage_sha, files, owner="stager"):

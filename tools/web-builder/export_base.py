@@ -45,6 +45,9 @@ pack_mod = _load_private_module('_radical_web_recovered_pack', RECOVERED_TOOLS /
 vita_mod = _load_private_module('_radical_web_recovered_vita', RECOVERED_TOOLS / 'vita.py')
 
 API_JSON = REPO / 'tools' / 'api.json'
+# The browser and native VPK paths use the same port tag and Vita version encoding.
+port_version = vita_mod.port_version
+app_version = vita_mod.app_version
 BASE_MANIFEST_FORMAT = 1
 AOT_BACKENDS = frozenset(('il2cpp', 'dn2cpp'))
 REL_PATH_RE = re.compile(r'^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$')
@@ -297,6 +300,18 @@ def make_param_sfo(
     data_table_off = key_table_off + len(keys_buf)
     header = struct.pack('<4sIIII', SFO_MAGIC, 0x00000101, key_table_off, data_table_off, len(_SFO_SCHEMA))
     return bytes(header + index_buf + keys_buf + data_buf)
+
+
+def il2cpp_steps(pack):
+    """Public, path-free repair and replacement instructions for BrowserIl2Cpp."""
+    steps = []
+    for asm in pack.assemblies:
+        rep = asm.replacement
+        step = dict(Name=asm.name, Args=pack.driver_args(asm, forbid_only=bool(rep)))
+        if rep:
+            step.update(References=rep.references, Unsafe=rep.unsafe, BoundBy=rep.bound_by)
+        steps.append(step)
+    return steps
 
 
 def make_packaged_game_txt(game_pack, layout='app0', texture_pack_rel=None, shader_cache=None):

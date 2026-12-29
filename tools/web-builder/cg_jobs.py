@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import stat
 import struct
+from functools import lru_cache
 
 STAGE_VERTEX = 0
 STAGE_FRAGMENT = 1
@@ -150,6 +151,20 @@ def _fnv1a(h: int, data: bytes) -> int:
     return h
 
 
+@lru_cache(maxsize=256)
+def _source_hash(stage, source, cache_schema, compile_options):
+    # Thousands of variants can share a long source prefix.
+    h = FNV_BASIS
+    h = _fnv1a(h, struct.pack("<I", cache_schema))
+    h = _fnv1a(h, compile_options.encode("utf-8") + b"\x00")
+    profile = b"sce_vp_psp2\x00" if stage == STAGE_VERTEX else b"sce_fp_psp2\x00"
+    h = _fnv1a(h, profile)
+    src_bytes = source.encode("utf-8")
+    h = _fnv1a(h, struct.pack("<I", len(src_bytes)))
+    h = _fnv1a(h, src_bytes)
+    return h
+
+
 def cache_key(
     stage: int,
     source: str,
@@ -161,14 +176,7 @@ def cache_key(
     """Computes Radical's 64-bit GXM shader cache key (`gxm::cache_key` in `shader_cache.cpp`)."""
     if stage not in (STAGE_VERTEX, STAGE_FRAGMENT):
         raise CgJobsError(f"invalid shader stage {stage!r}")
-    h = FNV_BASIS
-    h = _fnv1a(h, struct.pack("<I", cache_schema))
-    h = _fnv1a(h, compile_options.encode("utf-8") + b"\x00")
-    profile = b"sce_vp_psp2\x00" if stage == STAGE_VERTEX else b"sce_fp_psp2\x00"
-    h = _fnv1a(h, profile)
-    src_bytes = source.encode("utf-8")
-    h = _fnv1a(h, struct.pack("<I", len(src_bytes)))
-    h = _fnv1a(h, src_bytes)
+    h = _source_hash(stage, source, cache_schema, compile_options)
     for d in defines:
         h = _fnv1a(h, d.encode("utf-8") + b"\x00")
     return h
@@ -199,6 +207,58 @@ def encode_cg_jobs(jobs: list[CgCompileJob]) -> bytes:
                 raise CgJobsError("define string exceeds 4096 bytes")
             out += struct.pack("<I", len(raw))
             out += raw
+    return bytes(out)
+
+
+@lru_cache(maxsize=256)
+def _launch_identifiers(source):
+    # Match launch_defines in shader_cache.cpp. If preprocessing can create
+    # identifiers we cannot see here, keep each job independent.
+    joined = re.sub(r"\\\r?\n", "", source)
+    if any(t in joined for t in ("\\", "##", "%:", "??", "include", "import")):
+        return None
+    return frozenset(re.findall("[A-Za-z0-9_]+", joined))
+
+
+def encode_launch_jobs(jobs: list[CgCompileJob]) -> bytes:
+    """RCGJ v2, for runtimes that support source tables and cache aliases."""
+    if not jobs or len(jobs) > MAX_JOBS or len({j.key for j in jobs}) != len(jobs):
+        raise CgJobsError("empty, duplicate or oversized launch job list")
+    groups = {}
+    sources = {}
+    for j in sorted(jobs, key=lambda job: job.key):
+        if j.stage not in (STAGE_VERTEX, STAGE_FRAGMENT) or len(j.defines) > MAX_JOB_DEFINES:
+            raise CgJobsError("invalid launch job")
+        sources.setdefault(j.source, len(sources))
+        words = _launch_identifiers(j.source)
+        key = j.key
+        if words is not None and all(re.fullmatch("[A-Za-z_][A-Za-z0-9_]*", d) for d in j.defines):
+            key = (j.stage, j.source, tuple(d for d in j.defines if d in words))
+        groups.setdefault(key, []).append(j)
+
+    out = bytearray(struct.pack("<4sIII", RCGJ_MAGIC, 2, len(groups), len(sources)))
+
+    def string(text, limit=MAX_JOB_STRING):
+        raw = text.encode("utf-8")
+        if len(raw) > limit:
+            raise CgJobsError("launch job string too long")
+        out.extend(struct.pack("<I", len(raw)))
+        out.extend(raw)
+
+    for source in sources:
+        string(source)
+    for group in groups.values():
+        j = group[0]
+        out += struct.pack("<QB", j.key, j.stage)
+        string(j.label)
+        out += struct.pack("<II", sources[j.source], len(j.defines))
+        for define in j.defines:
+            string(define, 4096)
+        out += struct.pack("<I", len(group) - 1)
+        for alias in group[1:]:
+            out += struct.pack("<Q", alias.key)
+    if len(out) >= 32 << 20:
+        raise CgJobsError("first-launch shader list must be below 32 MiB")
     return bytes(out)
 
 
@@ -1537,6 +1597,9 @@ def generate_cg_jobs(
                             parts.append("RADICAL_UI_STRAIGHT")
                         label += f" [{' '.join(parts)}]"
                     add_job(stage, label, cg.vertex if vert else cg.fragment, defs)
+                    if vert and "RADICAL_RIGID_VS" in cg.vertex and "RADICAL_RIGID_VS" not in extra:
+                        rigid = cg_defines(cg, stage, kws, consts, straight_alpha, [*extra, "RADICAL_RIGID_VS"])
+                        add_job(stage, label + " [RADICAL_RIGID_VS]", cg.vertex, rigid)
 
                 def maybe_emit_spot_cookie(
                     kws: list[str],
@@ -1582,8 +1645,30 @@ def generate_cg_jobs(
                     emit_variant(STAGE_FRAGMENT, ps.keywords, consts, own_cg)
                     maybe_emit_spot_cookie(ps.keywords, consts, own_cg)
 
+                # A stage only depends on the opposite stage through program selection
+                # and the forward-light defines. Keep every variant on its own side,
+                # but avoid repeating the same cross-product for unrelated keywords.
+                required = {k for p in candidates for k in p.keywords}
+                allowed = [set(p.allowed_keywords) for p in candidates if p.allowed_keywords]
+                lights = any(p.cross_stage_light_defines for p in candidates)
+                if lights:
+                    required.update(_LIGHT_KEYWORDS)
+
+                def signature(kws, consts):
+                    return (frozenset(required.intersection(kws)),
+                            tuple(a.issuperset(kws) for a in allowed),
+                            lights and "_LightMatrix0" in consts)
+
+                fragments = {}
+                for ps_data in active_ps:
+                    fragments.setdefault(signature(*ps_data[:2]), ps_data)
+                seen = set()
                 for vs_kws, vs_consts, vs_cg in active_vs:
-                    for ps_kws, ps_consts, ps_cg in active_ps:
+                    key = signature(vs_kws, vs_consts)
+                    # The first occurrence also emits all fragment jobs for this vertex signature.
+                    partners = fragments.values() if key in seen else active_ps
+                    seen.add(key)
+                    for ps_kws, ps_consts, ps_cg in partners:
                         pair_cg = pick_cg_pair_program(
                             vs_cg, ps_cg, game_list, builtin_list, sd.name, pi, vs_kws, ps_kws
                         )

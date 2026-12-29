@@ -234,6 +234,15 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
         sys.exit(f"FAIL: GameBehaviour_MathfBridgeProbe unexpectedly widened to double:\n{mathf_probe_body}")
     print("Mathf intrinsics: GameBehaviour_MathfBridgeProbe lowered inline in single precision")
 
+    # 2f. CreateSpan<double> reads RVA data in place. Check the alignment guarantee
+    # on every declaration and definition, even when the host tolerates unaligned reads.
+    blobs = re.findall(r"^.*\bconst uint8_t blob_\d+\[\] *(?:;|=)", all_gen_text, re.M)
+    if {line[-1] for line in blobs} != {";", "="}:
+        sys.exit("FAIL: missing RVA blob declarations or definitions")
+    for line in blobs:
+        if "alignas(8)" not in line:
+            sys.exit(f"FAIL: RVA blob lacks 8-byte alignment: {line}")
+
     # 3. Build dn2cpp_runtime + upstream bdwgc static libraries
     rt_build = runtime_build.resolve() if runtime_build else (work / "rt-build")
     # bdwgc from Radical's translation unit around it (the patch's DN2CPP_GC_SOURCE), as tools/recovered/build.py

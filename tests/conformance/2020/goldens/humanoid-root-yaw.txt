@@ -1,0 +1,3 @@
+BEGIN humanoid-root-yaw default
+motion x=p:0 y=p:0 z=p:10840 qx=p:0 qy=p:6000 qz=p:0 qw=p:8000
+END

@@ -1,6 +1,12 @@
 # Radical on a PS Vita console
 
-Tools for deploying and running Radical VPKs on real PS Vita hardware over vitacompanion (FTP port 1337, commands port 1338) and the console agent (`RDCT00001`).
+Tools for deploying and running Radical VPKs on real PS Vita hardware over vitacompanion (Wi-Fi FTP port 1337 / commands port 1338, or USB CDC serial via `usb:<port|auto>`) and the console agent (`RDCT00001`).
+
+## Vitacompanion setup & capabilities
+
+- **Recommended:** `xob0t/vitacompanion` (`master`, synced with `devnoname120/vitacompanion` 1.13+), which combines upstream `panel on|off`, USB transport (`usb on|auto`), `kmod`/`umod`, native `screenshot`, and input recording with `perf` (foreground app status + external CPU/clocks/FPS/battery) and fast streamed VPK `install`.
+- **Stock upstream (`devnoname120/vitacompanion` 1.13+):** Also works out of the box. `device.Console` probes `help` once per session: when `install` is absent, it unpacks VPKs locally, uploads them, and calls stock `promote`; when `perf` is absent, `run.py` skips external `perf` polls (Radical's Vita host records per-core CPU load `cpu0..3_pct` and `batt_c` in `frames.tsv`, plus a `perf:` clocks/CPU/battery summary in `radical.log`).
+- **USB transport:** Enable `usb on` (or `usb auto`) on the Vita and list `"usb:auto"` or `"usb:COM4"` (or `"usb:/dev/ttyACM0"`) under `consoles` in [local-config.md](local-config.md) with its own lock file. All `device.py` / `run.py` commands work over USB without Wi-Fi.
 
 ## Hardware locking (mandatory)
 
@@ -14,7 +20,7 @@ Port scripts that launch `lock.py` with `env=device.wrapper_env(host)` already s
 |---|---|
 | `tools/vita-console/lock.py` | Shared lock (`vita-device`, `vita3k-<n>`): `run`, `take`, `release`, `wait`, `status` |
 | `tools/vita-console/agent/agent.cpp`, `build.sh` | Safe eboot (`RDCT00001`) handling `df <dev>` (`sceAppMgrGetDevInfo`) and `hash <dir>` (SHA-256) |
-| `tools/vita-console/device.py` | Lock check, FTP, vitacompanion commands, agent RPC, run markers, journaled `publish`/`reconcile`, safe `remove_tree` |
+| `tools/vita-console/device.py`, `usb_transport.py` | Lock check, FTP/USB transport, vitacompanion commands + capability probing, agent RPC, run markers, journaled `publish`/`reconcile`, safe `remove_tree` |
 | `tools/vita-console/run.py`, `run_metrics.py`, `console_deploy.py` | Runners (`game`, `ab`, `probes`, `restore-saves`), `frames.tsv` metrics/A-B summaries, verified deploy |
 | `tools/tests/test_vita_console.py`, `test_vita_lock.py` | Fake-console and lock unit tests |
 
@@ -40,7 +46,7 @@ python -I tools/vita-console/lock.py run vita-device "<who>: game" --host <conso
     python -I tools/vita-console/run.py --host <console> game --vpk <vpk> --out <dir> \
         --frames 2400 --seconds 900 --env RADICAL_FIXED_DT=1 --env RADICAL_RENDER_SHOT=1200,2399 \
         [--input <script>] [--calls <file>] [--system-language English|--no-system-language] \
-        [--keep-cache] [--clear-saves] [--save-backup-dir <dir>] \
+        [--keep-cache] [--clear-saves] [--real-saves|--clear-real-saves] [--save-backup-dir <dir>] \
         [--deploy auto|full|none] [--screen off|on]
 
 python -I tools/vita-console/run.py --host <console-a>,<console-b> ab --vpk <vpk> --out <dir> \
@@ -66,6 +72,6 @@ python -I tools/vita-console/lock.py run vita-device "<who>: restore-saves" --ho
 ## The screen
 
 Agent runs default to `--screen off` to prevent OLED burn-in:
-- **During a run:** `run.txt` passes `env RADICAL_VITA_SCREEN=off` (ignored on manual LiveArea launches). `device_gxm.cpp` scans out a 1 MiB main-memory all-black 480×272 framebuffer (never CDRAM) while rendering full frames into the display ring so `RADICAL_RENDER_SHOT`, vblank pacing, and vitacompanion `perf` work normally.
-- **Between runs:** `run.py` sends `nosleep on; screen off` after every run and agent call (turning the display back on before launch so the OS doesn't pause the app). Use `--screen on` only when watching a run.
-- **No vitacompanion `screenshot`:** `device.Console.cmd` blocks `screenshot` (causes OOM/FTP hangs on hardware); use `RADICAL_RENDER_SHOT`.
+- **During a run:** `device.Console.awake()` wakes the OS display state (so apps are never paused by ScePower display-off) and sends vitacompanion's `panel off` (`nosleep on; screen on; wait 500ms; panel off`), powering off only the OLED/LCD panel while the game and console agent run normally (no engine black-framebuffer shim is needed; `RADICAL_RENDER_SHOT`, vblank pacing, and vitacompanion `perf` work normally). Polling loops send `nosleep on` (`keep_awake()`) so the panel stays dark throughout the run.
+- **Between runs:** `run.py` and `Console.agent()` call `rest()`, sending `nosleep on; panel off` (or falling back to `nosleep on; screen off` on older vitacompanion builds without `panel`). Use `--screen on` (`panel on`) when watching a run; pressing the physical power button also wakes the display normally.
+- **No vitacompanion `screenshot`:** `device.Console.cmd` blocks `screenshot` in automated tools; use `RADICAL_RENDER_SHOT` for deterministic back-buffer captures.

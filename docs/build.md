@@ -12,6 +12,10 @@ When CMake finds `ccache` (checking beside the compiler first, as WinLibs MinGW 
 
 Inspect or clear with `ccache -d <cache> -s` / `ccache -d <cache> -C`.
 
+## Repeating a dn2cpp PC build
+
+The PC builder can reuse the last C++ translation in its own work directory. It still builds the transpiler, checks the linked assemblies and game data, and verifies the generated files by content. Changed inputs, extra or missing output files and a missing `il2cpp/cpp.sha256` all trigger regeneration. Object checks, linking and package verification still run. Source packages, unpinned development builds and runs with `DN2CPP_*` diagnostic settings always regenerate.
+
 ## Fetch cache
 
 Pinned `FetchContent` dependencies (`Box2D`, `libogg`, `libvorbis`, `stb`, `Wuffs`, `LZ4`, `xxHash`, `bcdec`) clone once on the PC and atomically publish without `.git` into `%LOCALAPPDATA%\radical\fetch\<name>-<hash>`, reused via `FETCHCONTENT_SOURCE_DIR_<NAME>` across all checkouts. Explicit `-DFETCHCONTENT_SOURCE_DIR_<NAME>=<dir>` still overrides.
@@ -19,6 +23,8 @@ Pinned `FetchContent` dependencies (`Box2D`, `libogg`, `libvorbis`, `stb`, `Wuff
 ## Build-time log
 
 With Ninja, `tools/build_times.cmake` appends a row to `%LOCALAPPDATA%\radical\build-times.tsv` whenever `radical` or `all` builds work (never failing the build on error): `time`, `checkout`, `build_dir`, `target`, `seconds`, `compiles`, `ccache_hits`, `ccache_misses`, `hit_rate`.
+
+The `radical_build_start` step records the positions of `.ninja_log` and `ccache-stats.log` before compilation, even on a no-op build. A no-op adds no TSV row. The `radical` row covers work completed by the time the engine links. The `all` row covers the same invocation through the last default library or executable. Seconds run from Ninja startup through each report. When Ninja regenerates the CMake files and restarts, timing begins at the restart. When comparing builds, use one row per invocation because the two rows overlap.
 
 ## Settings
 

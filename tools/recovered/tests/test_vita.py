@@ -43,7 +43,7 @@ import build  # noqa: E402
 import pack as packs  # noqa: E402
 import vita  # noqa: E402
 import vita_result  # noqa: E402
-from helpers import CSC, csc, fresh  # noqa: E402
+from helpers import CSC, OUT, csc, fresh  # noqa: E402
 
 _fb_spec = importlib.util.spec_from_file_location("radical_find_bash", TOOLS.parent / "find_bash.py")
 _find_bash_mod = importlib.util.module_from_spec(_fb_spec)
@@ -564,9 +564,13 @@ class VitaPackage(Chain):
         base_a = {"arch": self.arch, "config": "Release", "recovered": [], "game": None,
                   "unity": str(self.unity), "vita_gc_time_slice_ms": None, "vita_heap_mb": None,
                   "vita_opt": None, "vita_host": "vita-host.example", "vita_jobs": 1}
-        with mock.patch.object(vita, "build", side_effect=fake_build):
+        with mock.patch.object(vita, "build", side_effect=fake_build) as remote, \
+                mock.patch.object(vita, "port_version", return_value="v1.1.2") as describe:
             build.stage_vpk(self.p, type("A", (), base_a)())
             rec = json.loads(build.record_file(self.p, "vpk")[0].read_text(encoding="utf-8"))
+            describe.assert_called_with(self.p.pack.dir)
+            self.assertEqual(remote.call_args.kwargs["app_ver"], "01.12")
+            self.assertEqual(rec["vita_build"]["app_ver"], "01.12")
             self.assertEqual(seen[-1], (False, False))
             self.assertFalse(rec["vita_build"]["physics3d"])
             self.assertFalse(rec["vita_build"]["navmesh"])
@@ -788,7 +792,7 @@ class VitaPackage(Chain):
         game_pkg = d / "pkg"
         (game_pkg / "cpp").mkdir(parents=True)
 
-        def run_case(name, cfg_text, build_sfo=True):
+        def run_case(name, cfg_text, build_sfo=True, app_ver=None):
             (game_pkg / "radical-game.txt").write_text(cfg_text, encoding="utf-8")
             bdir = d / f"b-{name}"
             sfo_json = d / f"sfo-{name}.json"
@@ -819,7 +823,7 @@ class VitaPackage(Chain):
             )
             rc = subprocess.run(
                 ["cmake", "-S", str(fake_src), "-B", str(bdir), "-G", "Ninja", "-DRADICAL_AOT_BACKEND=dn2cpp",
-                 "-DRADICAL_VITA_PACK_RELOCS=OFF"],  # the stub vita_create_self, not the packed chain
+                 "-DRADICAL_VITA_PACK_RELOCS=OFF", *([f"-DRADICAL_VITA_APP_VER={app_ver}"] if app_ver else [])],
                 capture_output=True, text=True, timeout=60,
             )
             if rc.returncode != 0 or not build_sfo:
@@ -831,6 +835,13 @@ class VitaPackage(Chain):
             self.assertEqual(rb.returncode, 0, rb.stdout + rb.stderr)
             return rc, json.loads(sfo_json.read_text(encoding="utf-8"))
 
+        cfg = "title_id DEMO00001\ntitle Full Game Title\n"
+        tagged, argv = run_case("tagged", cfg, app_ver="01.72")
+        self.assertEqual(tagged.returncode, 0, tagged.stdout + tagged.stderr)
+        self.assertIn("APP_VER=01.72", argv)
+        invalid, _ = run_case("invalid-version", cfg, app_ver="1.7.2")
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("RADICAL_VITA_APP_VER", invalid.stderr)
         r1, argv1 = run_case("with-stitle", "title_id DEMO00001\ntitle Full Game Title\nshort_title Short Name\n")
         self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
         self.assertEqual(argv1[:-1], [
@@ -1255,6 +1266,29 @@ class VitaHostConfig(unittest.TestCase):
             self.assertEqual(vita.remote_base(), "/srv/elsewhere/radical")
         with mock.patch.dict(os.environ, {"RADICAL_LOCAL_CONFIG": str(cfg), "RADICAL_VITA_ROOT": "/srv/override"}):
             self.assertEqual(vita.remote_base(), "/srv/override/radical")
+
+
+class AppVersion(unittest.TestCase):
+    def test_release_tags_and_describe(self):
+        for version, expected in (("v1.0.0", "01.00"), ("v1.7.2", "01.72"), ("v1.2", "01.20"),
+                                  ("v0.4.0-22-gdd7e0b6", "00.40"), ("v2.3-dirty", "02.30"),
+                                  ("v9.9.9-3-gabc123-dirty", "09.99")):
+            self.assertEqual(vita.app_version(version), expected)
+        for version in ("v10.2.3", "v1.11.2", "v2.0.10", "v2.2.1-rc1", "abcdef", "dev", ""):
+            self.assertEqual(vita.app_version(version), "01.00")
+
+    def test_port_tag_from_nested_pack(self):
+        OUT.mkdir(parents=True, exist_ok=True)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=OUT, prefix="vita-version-")))
+        pack = root / "recovered"
+        pack.mkdir()
+        for args in (["init", "-q"], ["-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                     "commit", "-qm", "release", "--allow-empty"], ["tag", "v1.7.2"],
+                     ["tag", "assets-v5"]):
+            subprocess.run(["git", "-C", str(root), *args], check=True)
+        self.assertEqual(vita.port_version(pack), "v1.7.2")
+        with mock.patch.object(vita.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(vita.port_version(pack), "dev")
 
 
 class VitaBuild(unittest.TestCase):
@@ -2145,8 +2179,9 @@ class VitaBuild(unittest.TestCase):
                 mock.patch.object(vita, "publish_dn2cpp", return_value=(False, "u" * 64, "/srv/vita-test/radical/dn2cpp-v2-" + "u" * 16)), \
                 mock.patch.object(vita, "send", return_value=(False, "s" * 64)), \
                 mock.patch.object(vita, "_run_remote", side_effect=fake_run_build):
-            vita.build(pkg, dn, d / "out")
+            vita.build(pkg, dn, d / "out", app_ver="01.72")
 
+        self.assertIn("-DRADICAL_VITA_APP_VER=01.72", seen["docker_cmd"])
         self.assertEqual(seen["orphan_timeout"], vita.SSH_ORPHAN_TIMEOUT)
         self.assertEqual(vita.SSH_ORPHAN_TIMEOUT, 300)
         self.assertIn(f"timeout -k 30 {vita.SSH_BUILD_REMOTE_TIMEOUT} docker run", seen["docker_cmd"])

@@ -23,8 +23,14 @@ namespace RadicalConformance
         }
 
         void OnEnable() { Mark("OnEnable"); }
+        void OnLevelWasLoaded() { Mark("OnLevelWasLoaded"); }
+        void OnLevelWasLoaded(int index) { Mark("OnLevelWasLoaded(int)"); }
         void Changed(Scene previous, Scene current) { Mark("activeSceneChanged"); }
-        void Loaded(Scene scene, LoadSceneMode mode) { Mark("sceneLoaded"); }
+        void Loaded(Scene scene, LoadSceneMode mode)
+        {
+            Mark("sceneLoaded");
+            Conf.Line("persistent calls=" + SceneClockProbe.PersistentCalls);
+        }
         void Start() { Mark("Start"); }
 
         void Update()

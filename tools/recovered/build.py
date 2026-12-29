@@ -1617,6 +1617,42 @@ def _float_semantics(a):
     return getattr(a, "dn2cpp_float_semantics", None) or "ieee32"
 
 
+def _generate_cpp(p, cmd, env, fw_dir, preserve_entries):
+    """Reuse only the last verified PC translation in this work directory."""
+    import objcache
+
+    out = inside_work(p.il2cpp_out)
+    cpp = out / "cpp"
+    stamp = out / "cpp.sha256"
+    # Source packages have their own exact output records. Development overrides can request
+    # dumps or side effects even when the generated C++ would be identical.
+    reuse = (not p.source_package and p.dn2cpp_source.get("pinned") and
+             not any(k.startswith("DN2CPP_") for k in env))
+
+    def inputs():
+        lists = [*preserve_entries, p.persistent_calls, p.engine_classes]
+        # The command includes all roots, references and options. Auto-ref also sees the CLI's
+        # default assemblies and .NET framework. Hash the freshly built generator itself.
+        return objcache.key("cpp-v1", *cmd, tree_digest(p.linked), tree_digest(p.dn2cpp_cli.parent),
+                            tree_digest(fw_dir, "*.dll"), files_digest(e["path"] for e in lists if e),
+                            *sorted((k, v) for k, v in env.items() if k.startswith("RADICAL_DN2CPP_")))
+
+    key = inputs() if reuse else None
+    if key and stamp.is_file() and cpp.resolve() == cpp and (cpp / "generated.cpp").is_file():
+        # GCC looks here before generated.h. Only pch() can validate and install this build's PCH.
+        (cpp / "generated.h.gch").unlink(missing_ok=True)
+        if stamp.read_bytes() == objcache.key(key, tree_digest(cpp)).encode():
+            log("  dn2cpp: reusing verified generated C++")
+            return
+    stamp.unlink(missing_ok=True)
+    if cpp.exists():
+        shutil.rmtree(cpp)
+    cpp.mkdir()
+    run(cmd, cwd=out, env=env, out=p.arch_dir / "dn2cpp.log")
+    if key and (cpp / "generated.cpp").is_file() and inputs() == key:
+        stamp.write_bytes(objcache.key(key, tree_digest(cpp)).encode())
+
+
 def dn2cpp_transpile(p, a):
     """Transpiles linked assemblies to C++17 via Radical's clean-room MIT dn2cpp backend
     (tools/dn2cpp-radical) into <il2cpp_out>/cpp. Zero Unity il2cpp.exe and zero global-metadata.dat."""
@@ -1631,9 +1667,6 @@ def dn2cpp_transpile(p, a):
         sys.exit(f"il2cpp (dn2cpp): {e}")
     out = inside_work(p.il2cpp_out)
     out.mkdir(parents=True, exist_ok=True)
-    if (out / "cpp").exists():
-        shutil.rmtree(out / "cpp")
-    (out / "cpp").mkdir(parents=True)
     clean_env = {k: v for k, v in os.environ.items()
                  if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
     # No MSBuild node or Roslyn compiler server left running after the build, outside the job cap and priority.
@@ -1685,7 +1718,7 @@ def dn2cpp_transpile(p, a):
     p.engine_classes = engine_classes_list(p)
     if p.engine_classes:
         cmd += ["--engine-classes", p.engine_classes["path"]]
-    run(cmd, cwd=out, env=clean_env, out=p.arch_dir / "dn2cpp.log")
+    _generate_cpp(p, cmd, clean_env, fw_dir, preserve_entries)
     for entry in preserve_entries:
         pl_path = Path(entry["path"])
         if not pl_path.is_file() or sha256(pl_path) != entry["sha256"]:
@@ -2628,8 +2661,9 @@ def stage_vpk(p, a):
     inside_work(fail_out)
     try:
         vita_host = vita.build_host(a.vita_host)  # --vita-host, else the local config (docs/local-config.md)
+        app_ver = vita.app_version(vita.port_version(p.pack.dir))
         used = vita.build(p.package, p.dn2cpp, inside_work(p.vpk),
-                          host=vita_host, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb, opt=a.vita_opt,
+                          host=vita_host, app_ver=app_ver, jobs=a.vita_jobs, heap_mb=a.vita_heap_mb, opt=a.vita_opt,
                           gc_time_slice_ms=gc, fail_out=fail_out, backend=p.backend,
                           test_controls=bool(getattr(a, "vita_test_controls", False)),
                           lto=vita_lto,
@@ -2673,7 +2707,7 @@ def stage_vpk(p, a):
         if p.vpk.exists():
             shutil.rmtree(inside_work(p.vpk))
         sys.exit(f"vpk: package title_id {cur_tid!r} does not match pack {p.pack.vita.title_id!r}")
-    vita_build = {"host": vita_host, "heap_mb": used["heap_mb"], "opt": used["opt"],
+    vita_build = {"host": vita_host, "app_ver": app_ver, "heap_mb": used["heap_mb"], "opt": used["opt"],
                   "gc_time_slice_ms": used["gc_time_slice_ms"], "test_controls": bool(used.get("test_controls")),
                   "lto": bool(used.get("lto", vita_lto)),
                   "physics3d": bool(used.get("physics3d", vita_physics3d)),
@@ -2711,10 +2745,10 @@ def stage_vpk(p, a):
     log(f"vpk: {p.vpk / 'radical_vita_game.vpk'}")
 
 
-def parser():
+def parser(*, add_help=True):
     # allow_abbrev=False: no option can be given by a prefix of its name (--pa for --pack), so a port's wrapper that
     # fixes --pack and --work knows every spelling of them.
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False)
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False, add_help=add_help)
     ap.add_argument("stages", nargs="*", choices=["tools"] + STAGES + [[]], default=[])
     ap.add_argument("--api-version", action="store_true", help="print the pipeline and run-harness API versions")
     ap.add_argument("--pack", help="the game pack: a folder holding game-pack.json, or the file (docs/game-pack.md)")
@@ -2799,6 +2833,40 @@ def parser():
     return ap
 
 
+def _selected_stages(a):
+    stages = a.stages or [s for s in STAGES if s != "vpk" or a.arch == VITA_ARCH]
+    if "tools" in stages and len(stages) > 1:
+        sys.exit("the tools stage runs alone")
+    if "vpk" in stages and a.arch != VITA_ARCH:
+        sys.exit(f"the vpk stage is for --arch {VITA_ARCH}")
+    return stages
+
+
+ForwardedStages = namedtuple("ForwardedStages", "stages options")
+
+
+class _ForwardedArg(str):
+    # Mark individual occurrences, even when a stage and an option value are the same interned string.
+    is_stage = False
+
+
+def forwarded_stages(argv):
+    """Classify a port's build arguments after it checks reserved options and removes its own switches.
+
+    Include the target --arch if the wrapper sets it. stages includes build defaults, or is empty for
+    help/version. options retains the original option spellings and order for wrappers that split a build.
+    """
+    ap = parser(add_help=False)
+    ap.add_argument("-h", "--help", action="store_true")
+    args = list(map(_ForwardedArg, argv))
+    a = ap.parse_args(args)
+    for stage in a.stages:
+        stage.is_stage = True
+    options = [str(arg) for arg in args if not arg.is_stage and arg != "--"]
+    stages = [] if a.help or a.api_version else list(map(str, _selected_stages(a)))
+    return ForwardedStages(stages, options)
+
+
 def main(argv=None):
     global WORK
     a = parser().parse_args(argv)
@@ -2807,11 +2875,7 @@ def main(argv=None):
         return
     if a.work:
         WORK = Path(a.work).resolve()
-    stages = a.stages or [s for s in STAGES if s != "vpk" or a.arch == VITA_ARCH]
-    if "tools" in stages and len(stages) > 1:
-        sys.exit("the tools stage runs alone")
-    if "vpk" in stages and a.arch != VITA_ARCH:
-        sys.exit(f"the vpk stage is for --arch {VITA_ARCH}")
+    stages = _selected_stages(a)
     if a.vita_livearea and a.arch != VITA_ARCH:
         sys.exit(f"--vita-livearea is for --arch {VITA_ARCH}")
     if a.vita_trophy and a.arch != VITA_ARCH:

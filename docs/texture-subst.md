@@ -2,6 +2,10 @@
 
 Whole-texture substitution (`texture_subst: 3` in `tools/api.json`) lets a port replace serialized `Texture2D` assets offline with device-native texels (`runtime/render/texture_subst.{h,cpp}`, `texture_subst_manifest.h`, `tools/texture-subst/subst.py`) without modifying game code or draw-time logic. (Unlike the frozen [LoadImage texture pack](texture-pack.md), this covers serialized `Texture2D` assets 1-to-1.)
 
+## Portable codecs
+
+For builds without native texture extensions, stage `tools/texture-subst/texture_fallback.py` alongside `subst.py`. The module provides NumPy BC1 and BC3 encoders and a first-mip Unity Crunch decoder for DXT1, DXT5 and DXT5A. Both encoders accept RGBA buffers, including strided views. A port can pass its browser encoder as `dxt=` and register the adapters its asset loader imports. Importing the shared module leaves native extensions alone.
+
 ## Pack format & layouts
 
 A pack folder holds `manifest.bin` and tightly partitioned sibling container files opened once via `PackFolder` (`render/texture_pack_file.h`). Records key by `(asset file name, path ID)` and store:

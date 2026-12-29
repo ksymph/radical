@@ -338,7 +338,7 @@ void map_bones(HumanRig& r, Transform* root, uint32_t owner) {
     r.applied_avatar_sig = 0;
     r.names = compact_name_any_write_epoch();
     r.id_epoch = instance_id_change_epoch();
-    r.epoch = graveyard_flush_epoch();
+    r.epoch = anim_asset_retire_epoch();
     r.retire_epoch = anim_retire_epoch();
     r.joints = {};
     muscles(r);
@@ -391,7 +391,7 @@ HumanRig* human_rig(Animator* a) {
     Transform* root = a->game_object->transform();
     if (!root) return nullptr;
     auto& rig = a->human;
-    const uint64_t epoch = graveyard_flush_epoch();
+    const uint64_t epoch = anim_asset_retire_epoch();
     const uint64_t id_epoch = instance_id_change_epoch();
     const uint64_t retire_epoch = anim_retire_epoch();
     bool remap = false;
@@ -401,17 +401,23 @@ HumanRig* human_rig(Animator* a) {
             rig.reset();
             return nullptr;
         }
-        if (!rig || rig->avatar != av) {
+        const bool same_rig = rig && rig->avatar == av;
+        const bool joints_intact = same_rig && rig->retire_epoch == retire_epoch && rig->id_epoch == id_epoch;
+        if (!same_rig) {
             rig = std::make_shared<HumanRig>();
             rig->avatar = av;
             for (int i = 0; i < HumanRig::channels; ++i) rig->values[i] = human_default(i);
         }
         rig->epoch = epoch;
         rig->id_epoch = id_epoch;
-        for (auto& j : rig->joints) {
-            if (j.id && find_object(j.id) != j.transform) {
-                j.transform = nullptr;
-                remap = true;
+        if (!joints_intact) {
+            for (auto& j : rig->joints) {
+                if (!j.id) continue;
+                Object* live = find_object(j.id);
+                if (!live || live != j.transform || live->destroyed || live->destroying) {
+                    j.transform = nullptr;
+                    remap = true;
+                }
             }
         }
     }
@@ -419,16 +425,17 @@ HumanRig* human_rig(Animator* a) {
         rig.reset();
         return nullptr;
     }
-    // Every mapped joint is anim_bound. Retirement advances the animation epoch,
-    // and DestroyImmediate marks the root hierarchy before invoking callbacks.
-    // ID changes and graveyard flushes were checked by pointer lookup above.
+    // Every mapped joint is anim_bound. Retirement advances anim_retire_epoch(), and a
+    // graveyard flush can free a retired bone without advancing anim_asset_retire_epoch().
+    // Validate via find_object(j.id) so we never dereference a freed Transform*.
     if (rig->retire_epoch != retire_epoch) {
         rig->retire_epoch = retire_epoch;
-        for (const auto& j : rig->joints) {
-            auto* t = j.transform;
-            if (t && (t->destroyed || t->destroying || t->instance_id != j.id)) {
+        for (auto& j : rig->joints) {
+            if (!j.id) continue;
+            Object* live = find_object(j.id);
+            if (!live || live != j.transform || live->destroyed || live->destroying) {
+                j.transform = nullptr;
                 remap = true;
-                break;
             }
         }
     }
@@ -461,6 +468,10 @@ void human_motion(const Contribution& c, float weight, float scale, Vector3& del
     };
     auto position = [&](float t) { return Vector3{sample(0,t), sample(1,t), sample(2,t)}; };
     auto orientation = [&](float t) {
+        // RootQ describes the humanoid body. Only its twist around local up drives
+        // the root, including the frame used to rotate the translation delta.
+        // Explicit MotionQ already describes root motion in all three axes.
+        if (d.extracted_root_curves) return normalized({0, sample(4,t), 0, sample(6,t)});
         return normalized({sample(3,t), sample(4,t), sample(5,t), sample(6,t)});
     };
     float a = c.prev_nt + c.cycle_offset, b = c.nt + c.cycle_offset;

@@ -30,6 +30,7 @@
 #include "player/director.h"
 #include "player/player.h"
 #include "render/matrix.h"
+#include "render/sprite.h"
 #include "render/ui.h"
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
@@ -122,6 +123,7 @@ FakeClass g_cls_string, g_cls_object, g_cls_int32, g_cls_float, g_cls_bool, g_cl
 FakeClass g_cls_vec3, g_cls_bad_struct, g_cls_bool_struct, g_cls_nested_blittable, g_cls_empty_struct;
 FakeClass g_cls_curve, g_cls_rtdesc;
 FakeClass g_cls_int_array, g_cls_obj_array, g_cls_int_list, g_cls_obj_list;
+FakeClass g_cls_vec2, g_cls_vec2_array, g_cls_vec2_list;
 FakeField g_curve_m_ptr_field;
 
 Il2CppString* make_str(const std::string& utf8) {
@@ -224,6 +226,13 @@ void setup_fake_il2cpp() {
         {"_version", g_cls_int32.self_type, offsetof(FakeList, version), kFieldPublic},
     };
 
+    init_cls(g_cls_vec2, "UnityEngine", "Vector2", IL2CPP_TYPE_VALUETYPE, true, sizeof(Vector2));
+    init_cls(g_cls_vec2_array, "UnityEngine", "Vector2[]", IL2CPP_TYPE_SZARRAY, false, 0);
+    g_cls_vec2_array.element = &g_cls_vec2;
+    init_cls(g_cls_vec2_list, "System.Collections.Generic", "List`1<Vector2>", IL2CPP_TYPE_CLASS, false, 0);
+    g_cls_vec2_list.fields = g_cls_int_list.fields;
+    g_cls_vec2_list.fields[0].type = g_cls_vec2_array.self_type;
+
     init_cls(g_cls_obj_list, "System.Collections.Generic", "List`1<Object>", IL2CPP_TYPE_CLASS, false, 0);
     g_cls_obj_list.fields = {
         {"_items", g_cls_obj_array.self_type, offsetof(FakeList, items), kFieldPublic},
@@ -260,7 +269,7 @@ void setup_fake_il2cpp() {
         if (!obj) return nullptr;
         // Both FakeWrapper and FakeList store FakeClass* — distinguish via known pointers.
         auto* fl = reinterpret_cast<FakeList*>(obj);
-        if (fl->klass == &g_cls_int_list || fl->klass == &g_cls_obj_list)
+        if (fl->klass == &g_cls_int_list || fl->klass == &g_cls_obj_list || fl->klass == &g_cls_vec2_list)
             return reinterpret_cast<Il2CppClass*>(fl->klass);
         auto* fw = reinterpret_cast<FakeWrapper*>(obj);
         return reinterpret_cast<Il2CppClass*>(fw->klass);
@@ -505,6 +514,26 @@ void test_geometry_utility() {
     expect(!test_aabb(planes_arr, &behind_far), "TestPlanesAABB behind far plane");
     expect(!test_aabb(planes_arr, &outside_left), "TestPlanesAABB outside left plane");
     expect(test_aabb(planes_arr, &straddle_right), "TestPlanesAABB straddling right plane");
+}
+
+void test_sprite_physics_shape() {
+    auto get = test_icall<void (*)(Il2CppObject*, int32_t, Il2CppObject*)>(
+        "UnityEngine.Sprite::GetPhysicsShapeImpl(UnityEngine.Sprite,System.Int32,System.Collections.Generic.List_UnityEngine_Vector2)");
+    if (!get) return;
+    auto* sprite = new Sprite();
+    sprite->physics_shapes = {{{1, 2}, {3, 4}, {5, 6}}, {{-2, 3}, {-1, 4}, {0, 3}, {-1, 2}}};
+    auto* self = make_wrapper(sprite);
+    FakeList list{&g_cls_vec2_list, make_array(&g_cls_vec2, 1), 1, 0};
+    auto* output = reinterpret_cast<Il2CppObject*>(&list);
+    get(self, 1, output);
+    expect(list.size == 4 && il2cpp::il2cpp_array_length(list.items) >= 4 &&
+               !std::memcmp(managed::array_data(list.items), sprite->physics_shapes[1].data(), 4 * sizeof(Vector2)),
+           "GetPhysicsShape grows the list and copies the selected polygon in order");
+    auto* grown = list.items;
+    get(self, 0, output);
+    expect(list.items == grown && list.size == 3 &&
+               !std::memcmp(managed::array_data(list.items), sprite->physics_shapes[0].data(), 3 * sizeof(Vector2)),
+           "GetPhysicsShape replaces the previous points in place");
 }
 
 void test_no_alloc_resize_list() {
@@ -796,6 +825,7 @@ int main() {
     test_math_icalls();
     test_geometry_utility();
     test_no_alloc_resize_list();
+    test_sprite_physics_shape();
     test_unsafe_utility();
     test_direct_and_system_icalls();
     audio::shutdown();

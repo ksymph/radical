@@ -16,6 +16,25 @@ python -I tools/recovered/build.py --api-version
 - **Provenance & trust:** Every stage writes `provenance.json` (`link-provenance.json` for `link`) chained back to `recover`; downstream stages refuse tampered, mismatched, or cross-pack inputs. Build identity checks cannot be disabled. Radical is store-agnostic (legacy `game.steam_api` is rejected; ports stub store APIs via passes/replacements).
 - **Legacy PC `--backend il2cpp`:** Runs UnityLinker + `il2cpp.exe` (MSVC via Bee); compile errors resolve to single methods and gate only methods listed in `gate` (`Gate.cs`). Run `radical.exe` with paired `--game-assembly <dll>` and `--il2cpp-data <dir>` (plus optional `--plugins <dir>`). `tools/check_icall_names.py` checks bound icall names against a reference `GameAssembly.dll`; `tools/recovered/compare.py` compares non-Steam reference vs recovered runs.
 
+## Stage decisions in port wrappers
+
+Check the wrapper's reserved options first, then remove only its own switches. Keep `--` and include
+the target if the wrapper fixes it (e.g. `["--arch", "armv7", *forwarded]`).
+
+```python
+locate.radical_tools("recovered", exe=False)
+from build import forwarded_stages
+
+plan = forwarded_stages(forwarded)
+if "package" in plan.stages:
+    prepare_package()
+```
+
+`plan.stages` includes the target's defaults when no stage was given. Help and API version queries
+select no stages. Forward the original arguments for a single build. To split a build, append each
+pass's stages to `plan.options`, which omits positional stages and the separator while preserving
+option values, repetitions and spelling. Invalid arguments raise `SystemExit` as in the build CLI.
+
 ## API versions (`tools/api.json`)
 
 Ports check these keys via `tools/port_locate.py` before invoking Radical tools:
@@ -24,7 +43,8 @@ Ports check these keys via `tools/port_locate.py` before invoking Radical tools:
 - `vita_target` (10): external local config for consoles/host, `dn2cpp`-only ARMv7 backend, `vita.cg_programs`, trophies/LiveArea, `Radical.Runtime.Target()`, `vita.gc_time_slice_ms` (default 3 ms incremental), `ux0:radical-data/` staging paths ([vita-game.md](vita-game.md)).
 - `texture_pack` (8): frozen `LoadImage` pack format ([texture-pack.md](texture-pack.md)).
 - `texture_subst` (3): whole-texture substitution including `P4_ABGR`/`P8_ABGR` and pre-swizzled DXT ([texture-subst.md](texture-subst.md)).
-- `web_builder` (6): frozen browser VPK base (`tools/web-builder/`).
+- `web_builder` (6): browser VPK base (`tools/web-builder/`).
+- `web_site` (1): [browser builder site staging, worker runtime and Pages deployment](web-builder.md).
 - `scene_cuts` (1): offline dead-subtree stripping, rules/manifest format 2 ([scene-cuts.md](scene-cuts.md)).
 - `port_helpers` (1): `tools/port_locate.py`, bundled repair engine (`tools/recovered/engine`), and `PlatformStubs`.
 

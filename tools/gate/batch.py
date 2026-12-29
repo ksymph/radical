@@ -59,6 +59,8 @@ def integrate(commits, routes, check, on_confirmed=None):
 def run_batch(folder, commits, registry, ports, on_confirmed=None):
     routes = {(g, n) for g, entry in registry.items() for n, r in entry["routes"].items()
               if "full" in r["tier"].split()}
+    if not routes:
+        raise ValueError("no full routes registered")
     sequence = 0
 
     def check(candidate, selected, fresh=False):
@@ -107,19 +109,13 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.port_ref and not a.retry:
         ap.error("--port-ref requires --retry")
-    port_refs = {}
-    for value in a.port_ref:
-        game, sep, ref = value.partition("=")
-        if not sep or not game or not ref:
-            ap.error(f"invalid --port-ref {value!r}; expected GAME=REF")
-        port_refs[game] = ref
-    if port_refs:
-        cfg = gate.local_config.load()
-        registry = gate.load_registry(cfg)
-        for game in port_refs:
-            if game not in registry:
-                ap.error(f"unknown game {game}; registered: {', '.join(registry)}")
+    port_refs = gate.parse_port_refs(ap, a.port_ref)
     checkout = gate.main_checkout(gate.REPO)
+    if port_refs:
+        names = gate.port_names(gate.local_config.load(), checkout)
+        for game in port_refs:
+            if game not in names:
+                ap.error(f"unknown game {game}; registered: {', '.join(sorted(names))}")
     root = checkout / "work" / "gate-batch"
     path = root / "state.json"
     if a.status:  # state is replaced atomically, even while a batch is running
@@ -150,7 +146,7 @@ def main(argv=None):
         if a.accept:
             if not state.get("edges") or state.get("blocked") != a.accept:
                 raise SystemExit("expected the exact blocked SHA of a confirmed difference")
-            save(path, {"verified": a.accept})
+            save(path, {"verified": a.accept, "ports": state.get("ports", {})})
             print(f"Accepted {a.accept}")
             return 0
         if state.get("blocked") and not a.retry:
@@ -165,14 +161,13 @@ def main(argv=None):
         commits = list(reversed(history[:history.index(base) + 1]))
         folder = root / dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         folder.mkdir(parents=True)
-        result = {"verified": base, "blocked": tip, "reports": str(folder)}
+        result = {"verified": base, "blocked": tip, "reports": str(folder), "ports": state.get("ports", {})}
         try:
-            if not port_refs:
-                cfg = gate.local_config.load()
-                registry = gate.load_registry(cfg)
-            ports = {g: gate.git(gate.port_checkout(cfg, g, e, checkout), "rev-parse",
-                                 (port_refs.get(g) or e.get("port_ref") or "HEAD") + "^{commit}")
-                     for g, e in registry.items()}
+            registry = gate.load_registry(gate.local_config.load(), port_refs=port_refs)
+            ports = {g: e["port_commit"] for g, e in registry.items()}
+            missing = (set(state.get("ports", {})) | set(port_refs)) - set(ports)
+            if missing:
+                raise ValueError("missing gate definitions or installs for " + ", ".join(sorted(missing)))
             result["ports"] = ports
             # Pause landings as soon as the difference repeats, even during a lengthy bisection.
             edges = run_batch(folder, commits, registry, ports, lambda: save(path, {**result, "bisecting": True}))

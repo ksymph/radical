@@ -107,6 +107,8 @@ int main() {
     Obj s = wrapper(shader);
     Text shader_name(shader->name.c_str(), shader->name.c_str() + shader->name.size());
     auto find = icall<Obj (*)(Il2CppString*)>("UnityEngine.ResourcesAPIInternal::FindShaderByName(System.String)");
+    auto legacy = icall<Obj (*)(Il2CppString*)>("UnityEngine.Shader::Find(System.String)");
+    expect(legacy(text(shader_name)) == s, "Shader.Find returns the bound shader wrapper");
     auto builtin = icall<Obj (*)(Il2CppString*)>("UnityEngine.Shader::FindBuiltin(System.String)");
     expect(find(text(shader_name)) == s && builtin(text(shader_name)) == s, "both lookups return the bound shader");
     auto enabled = icall<bool (*)(Il2CppString*)>("UnityEngine.Shader::IsKeywordEnabled(System.String)");

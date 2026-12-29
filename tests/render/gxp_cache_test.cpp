@@ -72,6 +72,53 @@ void test_launch_groups() {
            "each member is published with its own key");
 }
 
+void test_compact_launch_jobs() {
+    const std::string src = "#if ENABLE\nfloat4 main() : COLOR { return 1; }\n#endif";
+    std::vector<CgCompileJob> jobs;
+    auto add = [&](std::vector<std::string> defs) {
+        auto key = cache_key(Stage::Fragment, src, defs);
+        jobs.push_back({key, Stage::Fragment, "label", src, std::move(defs)});
+    };
+    add({"ENABLE"});
+    add({"UNUSED", "ENABLE"});
+    add({});
+    add({"OTHER"});
+    const auto bin = encode_launch_jobs(jobs);
+    std::vector<CgCompileJob> decoded;
+    LaunchAliases aliases;
+    std::string why;
+    expect(!decode_cg_jobs(bin.data(), bin.size(), decoded, why), "offline compiler refuses aliases");
+    expect(decode_cg_jobs(bin.data(), bin.size(), decoded, why, &aliases), "compact launch list decodes");
+    expect(decoded.size() == 2 && aliases.size() == 2, "one job per equivalent group");
+    if (decoded.size() != 2) return;
+    expect(decoded[0].text() == src && &decoded[0].text() == &decoded[1].text(), "source shared across groups");
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        const auto& rep = decoded[i / 2];
+        expect(launch_key(aliases, jobs[i].key) == cache_key(rep.stage, rep.text(), rep.defines),
+               "original cache keys resolve to their representative");
+    }
+    const auto gxp = minimal_valid_gxp();
+    std::vector<std::pair<uint64_t, std::vector<uint8_t>>> entries;
+    for (const auto& job : decoded) entries.emplace_back(job.key, wrap_entry(job.key, "v1", gxp));
+    const auto pack = encode_cache_pack(entries);
+    expect(valid_launch_pack(decoded, pack, "v1", why), "compact cache covers the whole launch list");
+    expect(!valid_launch_pack(decoded, pack, "v2", why), "compact cache checks compiler identity");
+    for (size_t n = 0; n < bin.size(); ++n)
+        expect(!decode_cg_jobs(bin.data(), n, decoded, why, &aliases), "truncated compact list rejected");
+    auto damaged = bin;
+    damaged[16 + 4 + src.size() + 9 + 4 + 5] = 1;
+    expect(!decode_cg_jobs(damaged.data(), damaged.size(), decoded, why, &aliases), "invalid source index rejected");
+    damaged = bin;
+    std::memcpy(damaged.data() + damaged.size() - 8, &jobs[0].key, 8);
+    expect(!decode_cg_jobs(damaged.data(), damaged.size(), decoded, why, &aliases), "alias cannot hide a job");
+    damaged = bin;
+    std::memcpy(damaged.data() + damaged.size() - 8, &jobs[1].key, 8);
+    expect(!decode_cg_jobs(damaged.data(), damaged.size(), decoded, why, &aliases), "duplicate alias rejected");
+    const auto old = encode_cg_jobs(jobs);
+    expect(decode_cg_jobs(old.data(), old.size(), decoded, why, &aliases) && aliases.empty() &&
+               decoded.size() == jobs.size() && decoded.front().text() == src, "legacy launch list still works");
+}
+
 void test_launch_pack() {
     std::vector<CgCompileJob> jobs{sprite_grid_job(), sprite_alpha_job()};
     const auto gxp = minimal_valid_gxp();
@@ -308,6 +355,7 @@ void test_optional_sprite_pack(uint64_t key) {
 int main() {
     test_options_and_keys();
     test_launch_groups();
+    test_compact_launch_jobs();
     test_launch_pack();
     test_wrap_unwrap_and_identity();
     test_cg_jobs_roundtrip();

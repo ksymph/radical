@@ -825,6 +825,12 @@ intptr_t LocalFree(intptr_t mem) {
     return 0;
 }
 
+// CoreLib's UTF-16 marshaller imports this directly. Match dn2cpp_native_free
+// for task memory allocated on dn2cpp's unmanaged C heap.
+void CoTaskMemFree(intptr_t mem) {
+    std::free(reinterpret_cast<void*>(mem));
+}
+
 void* _aligned_malloc(uintptr_t size, uintptr_t alignment) {
     size_t align = static_cast<size_t>(alignment);
     if (align == 0 || (align & (align - 1)) != 0) {
@@ -1040,6 +1046,18 @@ int32_t QueryUnbiasedInterruptTime(void* time_100ns) {
     }
     return 1;
 }
+
+#ifndef __SWITCH__
+// Vita has no Windows system directory. Use the existing data root for
+// Environment.SystemDirectory and Environment.GetFolderPath(System).
+uint32_t GetSystemDirectoryW(void* buffer, uint32_t size) {
+    static constexpr char16_t path[] = u"ux0:data";
+    constexpr uint32_t needed = sizeof(path) / sizeof(path[0]);
+    if (!buffer || size < needed) return needed;
+    std::memcpy(buffer, path, sizeof(path));
+    return needed - 1;
+}
+#endif
 
 uint32_t GetFullPathNameW(void* file_name, uint32_t buffer_len, void* buffer, intptr_t file_part) {
     if (!file_name) {

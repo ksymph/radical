@@ -9,7 +9,12 @@ namespace RadicalConformance
         static string Make()
         {
             var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
-            new GameObject("Clock").AddComponent<SceneClockLog>();
+            var clock = new GameObject("Clock");
+            clock.AddComponent<SceneClockLog>();
+            clock.AddComponent<SceneClockListener>().enabled = false;
+            var inactive = new GameObject("Inactive");
+            inactive.SetActive(false);
+            inactive.AddComponent<SceneClockListener>();
             string path = ConformanceBuild.Gen + "/SceneClock.unity";
             EditorSceneManager.SaveScene(scene, path);
             return path;
