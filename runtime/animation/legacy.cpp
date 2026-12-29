@@ -440,6 +440,7 @@ struct LegacySampleEntry {
     float weight = 0.0f;
     int32_t layer = 0;
     bool additive = false;
+    bool once_endpoint = false;
 };
 
 void apply_legacy_pose(Component* owner, GameObject* root_go, const std::shared_ptr<anim::TimelineRuntime>& pose,
@@ -1442,7 +1443,7 @@ void Animation::evaluate(float dt, bool sample_only, bool use_global_clock, doub
         // CrossFade-out weight reaches 0, leaving a tiny residual weight (1e-4) in that frame's blend pass.
         std::vector<anim::PendingEvent> events;
         std::vector<LegacySampleEntry> samples;
-        constexpr float kFadeDropoutWeight = 0.0001f;
+        constexpr float kDropoutWeight = 0.0001f;
         for (auto& up : states) {
             AnimationState* s = up.get();
             if (s->enabled && s->pending_fade_stop) {
@@ -1454,7 +1455,7 @@ void Animation::evaluate(float dt, bool sample_only, bool use_global_clock, doub
                         if (wrap == kLoop) t -= std::floor(t);
                         else if (wrap == kPingPong) t = ping_pong(t);
                         else t = std::clamp(t, 0.0f, 1.0f);
-                        samples.push_back({s, clip, t * length, kFadeDropoutWeight, s->layer, false});
+                        samples.push_back({s, clip, t * length, kDropoutWeight, s->layer, false});
                     }
                 }
                 s->stop();
@@ -1554,12 +1555,15 @@ void Animation::evaluate(float dt, bool sample_only, bool use_global_clock, doub
                     s->cross_faded_queued
                         ? ((s->speed >= 0.0f && t >= 1.0f) || (s->speed < 0.0f && t <= 0.0f) || length <= 0.0f)
                         : (t > 1.0f || t < 0.0f || length <= 0.0f);
-                if (wrap != kClampForever && hit_end) {
-                    const bool past = s->cross_faded_queued || (from >= 1.0f && t > 1.0f) || (from <= 0.0f && t < 0.0f);
-                    s->stop();
-                    if (past) continue;
-                }
                 t = std::clamp(t, 0.0f, 1.0f);
+                if (wrap != kClampForever && hit_end) {
+                    // Unity samples a stopped Once state with the same residual weight as a fade-out.
+                    // Alone it normalizes to the endpoint. Queued clones disappear without this sample.
+                    s->stop();
+                    if (!s->auto_cleanup && clip->ensure_curves())
+                        samples.push_back({s, clip, t * length, kDropoutWeight, s->layer, s->blend_mode == 1, true});
+                    continue;
+                }
             }
             if (s->weight > 0.0f) {
                 samples.push_back({s, clip, t * length, s->weight, s->layer, s->blend_mode == 1});
@@ -1629,7 +1633,10 @@ void Animation::evaluate(float dt, bool sample_only, bool use_global_clock, doub
         }
 
         if (triggered_queued) {
-            samples.clear();
+            // Rebuilding from enabled states alone would lose the outgoing endpoint on an overshoot.
+            samples.erase(std::remove_if(samples.begin(), samples.end(),
+                                         [](const LegacySampleEntry& sample) { return !sample.once_endpoint; }),
+                          samples.end());
             for (const auto& up : states) {
                 AnimationState* s = up.get();
                 if (!s->enabled || !(s->weight > 0.0f)) continue;

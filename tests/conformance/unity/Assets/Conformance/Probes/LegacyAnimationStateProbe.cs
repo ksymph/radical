@@ -476,6 +476,60 @@ namespace RadicalConformance
             }
         }
 
+        // ---- Case: once ----
+        readonly List<Animation> onceTargets = new List<Animation>();
+
+        Animation PlayOnce(string label, float speed = 1.5f, WrapMode wrap = WrapMode.Once)
+        {
+            var go = new GameObject(label);
+            go.transform.SetParent(transform, false);
+            var anim = go.AddComponent<Animation>();
+            anim.playAutomatically = false;
+            anim.AddClip(MakePosXClip("A", 2f, 10f, 0.5f, wrap), "A");
+            anim["A"].speed = speed;
+            anim.Play("A");
+            if (speed < 0f) anim["A"].time = anim["A"].length;
+            onceTargets.Add(anim);
+            return anim;
+        }
+
+        void StepOnce()
+        {
+            if (Frame == 0)
+            {
+                // At 8 fps, speed 1.5 steps from 0.375 to 0.5625, skipping the exact end.
+                PlayOnce("forward");
+                PlayOnce("reverse", -1.5f);
+                PlayOnce("default", 1.5f, WrapMode.Default);
+                PlayOnce("clamp", 1.5f, WrapMode.ClampForever);
+                PlayOnce("exact", 2f);
+                var blend = PlayOnce("blend");
+                blend.AddClip(MakeConstPosClip("Base", 20f, 0f, false, 1f), "Base");
+                blend["Base"].enabled = true;
+                blend["Base"].weight = 0.75f;
+                blend["A"].weight = 0.25f;
+                var queue = PlayOnce("queue");
+                queue.AddClip(MakePosXClip("B", 30f, 38f, 0.5f), "B");
+                queue.PlayQueued("B").speed = 1.5f;
+            }
+            if (Frame == 3)
+                transform.Find("exact").localPosition = Vector3.right * 99f;
+            if (Frame == 8) Finish();
+        }
+
+        void LogOnce()
+        {
+            Conf.Begin("once");
+            Conf.Add("f", Frame);
+            foreach (var anim in onceTargets)
+            {
+                var s = anim["A"];
+                Conf.Add(anim.name, Conf.P(anim.transform.localPosition.x) + ":" + Conf.B(s.enabled) +
+                         ":" + Conf.P(s.weight) + ":" + Conf.B(anim.isPlaying));
+            }
+            Conf.End();
+        }
+
         // ---- Case: blending ----
         Animation blAnim;
         Transform blChild, blGrand;
@@ -666,6 +720,7 @@ namespace RadicalConformance
             if (Conf.Case == "clips") { if (Frame == 0) RunClipsCase(); return; }
             if (Conf.Case == "playback") { StepPlayback(); return; }
             if (Conf.Case == "wrap-speed") { StepWrapSpeed(); return; }
+            if (Conf.Case == "once") { StepOnce(); return; }
             if (Conf.Case == "blending") { StepBlending(); return; }
             Finish();
         }
@@ -682,6 +737,7 @@ namespace RadicalConformance
         void LateUpdate()
         {
             if (Frame < 0 || Conf.Done) return;
+            if (Conf.Case == "once") { LogOnce(); return; }
 
             if (Conf.Case == "playback" && pbAnim != null)
             {

@@ -1,0 +1,10 @@
+BEGIN legacy-animation-state once
+once f=0 forward=p:20000:1:p:10000:1 reverse=p:100000:1:p:10000:1 default=p:20000:1:p:10000:1 clamp=p:20000:1:p:10000:1 exact=p:20000:1:p:10000:1 blend=p:155000:1:p:2500:1 queue=p:20000:1:p:10000:1
+once f=1 forward=p:50000:1:p:10000:1 reverse=p:70000:1:p:10000:1 default=p:50000:1:p:10000:1 clamp=p:50000:1:p:10000:1 exact=p:60000:1:p:10000:1 blend=p:162500:1:p:2500:1 queue=p:50000:1:p:10000:1
+once f=2 forward=p:80000:1:p:10000:1 reverse=p:40000:1:p:10000:1 default=p:80000:1:p:10000:1 clamp=p:80000:1:p:10000:1 exact=p:100000:1:p:10000:1 blend=p:170000:1:p:2500:1 queue=p:80000:1:p:10000:1
+once f=3 forward=p:100000:0:p:0:0 reverse=p:20000:0:p:0:0 default=p:100000:0:p:0:0 clamp=p:100000:1:p:10000:1 exact=p:100000:0:p:0:0 blend=p:199987:0:p:0:1 queue=p:299980:0:p:0:1
+once f=4 forward=p:100000:0:p:0:0 reverse=p:20000:0:p:0:0 default=p:100000:0:p:0:0 clamp=p:100000:1:p:10000:1 exact=p:100000:0:p:0:0 blend=p:200000:0:p:0:1 queue=p:330000:0:p:0:1
+once f=5 forward=p:100000:0:p:0:0 reverse=p:20000:0:p:0:0 default=p:100000:0:p:0:0 clamp=p:100000:1:p:10000:1 exact=p:100000:0:p:0:0 blend=p:200000:0:p:0:1 queue=p:360000:0:p:0:1
+once f=6 forward=p:100000:0:p:0:0 reverse=p:20000:0:p:0:0 default=p:100000:0:p:0:0 clamp=p:100000:1:p:10000:1 exact=p:100000:0:p:0:0 blend=p:200000:0:p:0:1 queue=p:360000:0:p:0:0
+once f=7 forward=p:100000:0:p:0:0 reverse=p:20000:0:p:0:0 default=p:100000:0:p:0:0 clamp=p:100000:1:p:10000:1 exact=p:100000:0:p:0:0 blend=p:200000:0:p:0:1 queue=p:360000:0:p:0:0
+END
