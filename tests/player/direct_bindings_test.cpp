@@ -271,6 +271,8 @@ void parent_lookup() {
     auto root_handle = test_icall<intptr_t (*)(intptr_t)>("UnityEngine.Transform::GetRoot_Injected(System.IntPtr)");
     auto find = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppReflectionType*, bool)>(
         "UnityEngine.GameObject::GetComponentInParent(System.Type,System.Boolean)");
+    auto find_2019 = test_icall<Il2CppObject* (*)(Il2CppObject*, Il2CppReflectionType*)>(
+        "UnityEngine.GameObject::GetComponentInParent(System.Type)");
     if (g_failures) return;
 
     auto* root = player::create_game_object("Root");
@@ -290,6 +292,7 @@ void parent_lookup() {
     middle->set_active_self(false);
     expect(far_camera && find(self, type, false) == far_camera, "skip an inactive parent and continue searching");
     expect(near_camera && find(self, type, true) == near_camera, "include the nearest inactive parent");
+    expect(find_2019(self, type) == far_camera, "2019 parent lookup excludes inactive parents");
     // The hierarchy probe's gc-C2-par-act and gc-C2-par-all cover this exact inactive receiver.
     auto* receiver = wrap(middle);
     expect(find(receiver, type, false) == far_camera, "parent lookup skips the inactive receiver");
@@ -333,6 +336,7 @@ void camera() {
 
 void canvas_layout() {
     using Flag = bool (*)(Il2CppObject*);
+    auto distance = test_icall<float (*)(Il2CppObject*)>("UnityEngine.Canvas::get_planeDistance()");
     auto root = test_icall<Flag>("UnityEngine.Canvas::get_isRootCanvas()");
     auto mode = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Canvas::get_renderMode()");
     auto scale = test_icall<float (*)(Il2CppObject*)>("UnityEngine.Canvas::get_scaleFactor()");
@@ -360,6 +364,8 @@ void canvas_layout() {
     canvas->render_mode = 2;
     set_scale(wrap(canvas), 1.5f);
     nested->override_sorting = true;
+    canvas->plane_distance = 17.5f;
+    expect(distance(wrap(nested)) == 17.5f, "nested canvas uses root plane distance");
     expect(root(wrap(canvas)) && !root(wrap(nested)) && mode(wrap(nested)) == 2, "nested canvas uses root render mode");
     expect(scale(wrap(canvas)) == 1.5f && sorting(wrap(nested)) && !sorting(wrap(canvas)), "canvas scale and sorting");
 
@@ -408,6 +414,9 @@ void ui_assets() {
 void canvas_renderer() {
     using Assign = void (*)(Il2CppObject*, Il2CppObject*);
     auto cull = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.CanvasRenderer::get_cull()");
+    auto transparent = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.CanvasRenderer::get_cullTransparentMesh()");
+    auto set_transparent = test_icall<void (*)(Il2CppObject*, bool)>(
+        "UnityEngine.CanvasRenderer::set_cullTransparentMesh(System.Boolean)");
     auto count = test_icall<void (*)(Il2CppObject*, int32_t)>("UnityEngine.CanvasRenderer::set_materialCount(System.Int32)");
     auto material = test_icall<void (*)(Il2CppObject*, Il2CppObject*, int32_t)>(
         "UnityEngine.CanvasRenderer::SetMaterial(UnityEngine.Material,System.Int32)");
@@ -422,7 +431,10 @@ void canvas_renderer() {
     auto* cr = new render::CanvasRenderer();
     auto* self = wrap(cr);
     cr->set_cull(true);
-    expect(cull(self), "renderer cull flag");
+    set_transparent(self, false);
+    expect(cull(self) && !transparent(self), "transparent mesh culling is independent of cull");
+    set_transparent(self, true);
+    expect(transparent(self) && cr->cull_transparent_mesh(), "transparent mesh culling reaches the renderer");
     (new render::Shader())->name = "UI/Default";
     auto* ui = render::default_canvas_material();
     auto* expected = ui ? wrap(ui) : nullptr;
@@ -794,6 +806,13 @@ void scene_bindings() {
         "UnityEngine.ParticleSystemRenderer::get_velocityScale_Injected(System.IntPtr)");
     auto load_all = test_icall<Il2CppArray* (*)(Il2CppString*, Il2CppReflectionType*)>(
         "UnityEngine.ResourcesAPIInternal::LoadAll(System.String,System.Type)");
+    auto legacy_all = test_icall<decltype(load_all)>("UnityEngine.Resources::LoadAll(System.String,System.Type)");
+    auto load = test_icall<Il2CppObject* (*)(Il2CppString*, Il2CppReflectionType*)>(
+        "UnityEngine.Resources::Load(System.String,System.Type)");
+    auto unload = test_icall<void (*)(Il2CppObject*)>("UnityEngine.Resources::UnloadAsset(UnityEngine.Object)");
+    using Find = Il2CppArray* (*)(Il2CppReflectionType*);
+    auto all = test_icall<Find>("UnityEngine.Resources::FindObjectsOfTypeAll(System.Type)");
+    auto active = test_icall<Find>("UnityEngine.Object::FindObjectsOfType(System.Type)");
     if (g_failures) return;
 
     auto* mesh = new render::MeshRenderer();
@@ -821,6 +840,32 @@ void scene_bindings() {
     auto* type = reinterpret_cast<Il2CppReflectionType*>(&camera_type);
     expect(load_all(il2cpp::il2cpp_string_new(u8"Missing/Caméra"), type) == reinterpret_cast<Il2CppArray*>(&empty_array),
            "LoadAll returns the managed array directly");
+    auto* missing = il2cpp::il2cpp_string_new("Missing/Asset");
+    expect(!load(missing, type) && legacy_all(missing, type) == reinterpret_cast<Il2CppArray*>(&empty_array),
+           "2019 resource misses return null for a single object and an empty managed array for LoadAll");
+    unload(wrap(new render::Texture2D()));
+
+    static int script_type;
+    auto* script = reinterpret_cast<Il2CppReflectionType*>(&script_type);
+    auto* on = new MonoBehaviour();
+    auto* off = new MonoBehaviour();
+    player::create_game_object("Active")->add_component(on);
+    auto* disabled = player::create_game_object("Inactive");
+    disabled->set_active_self(false);
+    disabled->add_component(off);
+    auto* first = wrap(on, script_type);
+    auto* second = wrap(off, script_type);
+    static std::vector<Il2CppObject*> results;
+    auto previous = il2cpp::il2cpp_array_new;
+    il2cpp::il2cpp_array_new = [](Il2CppClass*, uintptr_t n) {
+        results.assign(n, nullptr);
+        return reinterpret_cast<Il2CppArray*>(results.data());
+    };
+    expect(all(script) && results.size() == 2 && results[0] == first && results[1] == second,
+           "Resources.FindObjectsOfTypeAll includes inactive objects");
+    expect(active(script) && results.size() == 1 && results[0] == first,
+           "2019 Object.FindObjectsOfType excludes inactive objects");
+    il2cpp::il2cpp_array_new = previous;
 }
 
 void hide_flags() {
@@ -860,6 +905,7 @@ void hide_flags() {
 void resource_request() {
     auto load = test_icall<Il2CppObject* (*)(Il2CppString*, Il2CppReflectionType*)>(
         "UnityEngine.ResourcesAPIInternal::LoadAsyncInternal(System.String,System.Type)");
+    auto legacy = test_icall<decltype(load)>("UnityEngine.Resources::LoadAsyncInternal(System.String,System.Type)");
     auto done = test_icall<bool (*)(Il2CppObject*)>("UnityEngine.AsyncOperation::get_isDone()");
     if (g_failures) return;
 
@@ -882,12 +928,51 @@ void resource_request() {
     expect(handles == before, "destroy releases the remaining handle on the player thread");
     expect(player::async_op_get_priority(id) == 0, "operation can be released");
 
-    auto* abandoned = reinterpret_cast<Wrapper*>(load(nullptr, nullptr));
+    auto* abandoned = reinterpret_cast<Wrapper*>(legacy(nullptr, nullptr));
     expect(abandoned && abandoned->operation, "a second request owns its own operation");
     if (!abandoned) return;
     player::async_op_destroy(abandoned->operation);
     player::tick_async_scene_ops("frame 1");
     expect(handles == before, "a request destroyed while pending releases both handles exactly once");
+}
+
+void screen_and_mask_bindings() {
+    using Obj = Il2CppObject*;
+    auto safe_area = test_icall<void (*)(Rect*)>("UnityEngine.Screen::get_safeArea_Injected(UnityEngine.Rect&)");
+    auto get = test_icall<int32_t (*)(Obj)>("UnityEngine.SpriteRenderer::get_maskInteraction()");
+    auto set = test_icall<void (*)(Obj, int32_t)>(
+        "UnityEngine.SpriteRenderer::set_maskInteraction(UnityEngine.SpriteMaskInteraction)");
+    auto sprite = test_icall<void (*)(Obj, Obj)>("UnityEngine.SpriteMask::set_sprite(UnityEngine.Sprite)");
+    auto front = test_icall<void (*)(Obj, int32_t)>("UnityEngine.SpriteMask::set_frontSortingOrder(System.Int32)");
+    auto back = test_icall<void (*)(Obj, int32_t)>("UnityEngine.SpriteMask::set_backSortingOrder(System.Int32)");
+    auto custom = test_icall<void (*)(Obj, bool)>("UnityEngine.SpriteMask::set_isCustomRangeActive(System.Boolean)");
+    if (g_failures) return;
+
+    const int w = player::state.screen_width, h = player::state.screen_height;
+    player::state.screen_width = 801;
+    player::state.screen_height = 603;
+    Rect area{-1, -1, -1, -1};
+    safe_area(&area);
+    expect(area.x == 0 && area.y == 0 && area.width == 801 && area.height == 603, "safe area spans the player window");
+    player::state.screen_width = w;
+    player::state.screen_height = h;
+    safe_area(&area);
+    expect(area.width == w && area.height == h, "safe area follows resolution changes");
+
+    auto* renderer = wrap(new render::SpriteRenderer());
+    set(renderer, 2);
+    expect(get(renderer) == 2, "sprite mask interaction round trips");
+    auto* mask = new render::SpriteMask();
+    auto* self = wrap(mask);
+    auto* asset = new render::Sprite();
+    sprite(self, wrap(asset));
+    front(self, 8);
+    back(self, -3);
+    custom(self, true);
+    expect(mask->sprite == asset && mask->front_sorting_order == 8 && mask->back_sorting_order == -3 &&
+               mask->is_custom_range_active, "sprite mask receives its sprite and custom range");
+    sprite(self, nullptr);
+    expect(!mask->sprite, "sprite mask clears its sprite");
 }
 
 void sprite_override_geometry() {
@@ -1142,6 +1227,8 @@ void unity2020_direct_sweep() {
         auto set_osize = test_icall<void (*)(Il2CppObject*, float)>(
             "UnityEngine.Camera::set_orthographicSize(System.Single)");
         auto get_pw = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Camera::get_pixelWidth()");
+        auto scaled_w = test_icall<decltype(get_pw)>("UnityEngine.Camera::get_scaledPixelWidth()");
+        auto scaled_h = test_icall<decltype(get_pw)>("UnityEngine.Camera::get_scaledPixelHeight()");
         auto get_ph = test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.Camera::get_pixelHeight()");
         auto get_pr = test_icall<void (*)(Il2CppObject*, Rect*)>(
             "UnityEngine.Camera::get_pixelRect_Injected(UnityEngine.Rect&)");
@@ -1183,6 +1270,8 @@ void unity2020_direct_sweep() {
         set_osize(cw, 4.0f);
         Rect pr{};
         get_pr(cw, &pr);
+        expect(scaled_w && scaled_h && scaled_w(cw) == 320 && scaled_h(cw) == 160,
+               "scaled camera dimensions use the render target");
         expect(get_cf(cw) == 2 && get_dtm(cw) == 5 && get_ortho(cw) && get_osize(cw) == 4.0f &&
                    get_pw(cw) == 320 && get_ph(cw) == 160 && pr.width == 320 && pr.height == 160 &&
                    get_td(cw) == 0,
@@ -2515,6 +2604,7 @@ int main() {
     light_properties();
     animator();
     resource_request();
+    screen_and_mask_bindings();
     sprite_override_geometry();
     canvas_layout();
     ui_assets();

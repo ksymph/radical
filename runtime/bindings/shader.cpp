@@ -267,3 +267,7 @@ RADICAL_ICALL("UnityEngine.ResourcesAPIInternal::FindShaderByName(System.String)
               resources_find_shader_by_name_direct, (Il2CppString* name)) {
     return managed::wrapper_of(lookup_shader(managed::to_utf8(name)));
 }
+
+RADICAL_ICALL("UnityEngine.Shader::Find(System.String)", Il2CppObject*, shader_find_direct, (Il2CppString* name)) {
+    return resources_find_shader_by_name_direct(name);
+}

@@ -1,0 +1,5 @@
+{
+  "probe": "direct-bindings",
+  "fps": 60,
+  "build": "mono"
+}
