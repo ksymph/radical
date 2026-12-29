@@ -1973,7 +1973,16 @@ void test_monobehaviour_embedded_typetree_remainder() {
     t_no_name.add_node(1, "int", "m_AfterScript", 4, 0, 1, 0);
     expect(t_no_name.finish(), "mb remainder: t_no_name finishes");
 
-    // Build a format-22 SerializedFile with all 5 MonoBehaviour types (each with its own type_index).
+    // Synthetic TypeTree where m_Enabled (aligned 1-byte UInt8) is the last matched field.
+    TypeTree t_ends_at_enabled;
+    t_ends_at_enabled.class_id = unity::MonoBehaviour::kClassId;
+    t_ends_at_enabled.add_node(0, "MonoBehaviour", "Base", -1, 0, 1, 0);
+    add_pptr_node(t_ends_at_enabled, 1, "PPtr<GameObject>", "m_GameObject");
+    t_ends_at_enabled.add_node(1, "UInt8", "m_Enabled", 1, kAlignFlag, 1, 0);
+    t_ends_at_enabled.add_node(1, "int", "m_AfterEnabled", 4, 0, 1, 0);
+    expect(t_ends_at_enabled.finish(), "mb remainder: t_ends_at_enabled finishes");
+
+    // Build a format-22 SerializedFile with all 6 MonoBehaviour types (each with its own type_index).
     struct TypeEntry {
         const TypeTree* tree;
         int16_t script_idx;
@@ -1985,6 +1994,7 @@ void test_monobehaviour_embedded_typetree_remainder() {
         {&t_base_only, 2, 0x30},
         {&t_editor, 3, 0x40},
         {&t_no_name, 4, 0x50},
+        {&t_ends_at_enabled, 5, 0x60},
     };
 
     auto encode_mb_header = [](ByteWriter& w, int32_t go_fid, int64_t go_pid, bool enabled, int32_t sc_fid,
@@ -2068,6 +2078,19 @@ void test_monobehaviour_embedded_typetree_remainder() {
 
     // Synthetic MonoBehaviour omitting m_Name.
     objs.push_back({302, 4, make_obj_bytes(0, 3002, true, 1, 5007, nullptr, managed_no_name.buf)});
+
+    // Synthetic MonoBehaviour ending at m_Enabled (aligned 1-byte scalar) + trailing int.
+    ByteWriter managed_after_enabled(false);
+    managed_after_enabled.i32(0x13572468);
+    {
+        ByteWriter w(false);
+        w.i32(0);
+        w.i64(3003);
+        w.u8(1);
+        w.align(4);  // m_Enabled kAlignFlag (3 pad bytes)
+        w.raw(managed_after_enabled.buf.data(), managed_after_enabled.buf.size());
+        objs.push_back({303, 5, w.buf});
+    }
 
     // Serialize format-22 file containing all types and objects.
     ByteWriter meta(false);
@@ -2163,6 +2186,12 @@ void test_monobehaviour_embedded_typetree_remainder() {
         const unity::MonoBehaviour* cached = db.get<unity::MonoBehaviour>(h);
         expect(cached != nullptr && cached->name == name_small && cached->raw == managed_a.buf,
                "mb remainder: small embedded get<MonoBehaviour>() returns exact raw payload");
+
+        unity::MonoBehaviour mb_no_rem;
+        expect(db.load(h, mb_no_rem, /*with_remainder=*/false),
+               "mb remainder: small embedded load(..., with_remainder=false) succeeds");
+        expect_eq(mb_no_rem.name, name_small, "mb remainder: with_remainder=false populates m_Name");
+        expect(mb_no_rem.raw.empty(), "mb remainder: with_remainder=false leaves raw empty (small)");
     }
 
     // 2. Large embedded-TypeTree MonoBehaviour (> 64 KiB streaming path).
@@ -2177,6 +2206,12 @@ void test_monobehaviour_embedded_typetree_remainder() {
         expect_eq(mb.name, name_large, "mb remainder: large embedded m_Name");
         expect_eq(mb.raw.size(), managed_b.buf.size(), "mb remainder: large embedded raw size");
         expect(mb.raw == managed_b.buf, "mb remainder: large embedded raw matches exact >64 KiB managed payload");
+
+        unity::MonoBehaviour mb_no_rem;
+        expect(db.load(h, mb_no_rem, /*with_remainder=*/false),
+               "mb remainder: large embedded load(..., with_remainder=false) succeeds");
+        expect_eq(mb_no_rem.name, name_large, "mb remainder: large with_remainder=false populates m_Name");
+        expect(mb_no_rem.raw.empty(), "mb remainder: with_remainder=false leaves raw empty (large)");
     }
 
     // 3. Distinct MonoBehaviour script types do not alias in SerializedFile::layout() or AssetDatabase::program().
@@ -2234,7 +2269,7 @@ void test_monobehaviour_embedded_typetree_remainder() {
                "mb remainder: editor-built raw begins right after aligned m_EditorClassIdentifier");
     }
 
-    // 8. Synthetic MonoBehaviour TypeTree omitting m_Name (ending at m_Script).
+    // 8. Synthetic MonoBehaviour TypeTree omitting m_Name (ending at m_Script) and ending at m_Enabled.
     {
         unity::MonoBehaviour mb;
         expect(db.load(db.find(sf, 302), mb), "mb remainder: no-m_Name load() succeeds");
@@ -2242,6 +2277,13 @@ void test_monobehaviour_embedded_typetree_remainder() {
         expect_eq(mb.script.path_id, int64_t(5007), "mb remainder: no-m_Name m_Script.path_id");
         expect(mb.name.empty(), "mb remainder: no-m_Name keeps empty name");
         expect(mb.raw == managed_no_name.buf, "mb remainder: no-m_Name raw matches trailing script field");
+
+        unity::MonoBehaviour mb_enabled;
+        expect(db.load(db.find(sf, 303), mb_enabled), "mb remainder: m_Enabled-last load() succeeds");
+        expect_eq(mb_enabled.game_object.path_id, int64_t(3003), "mb remainder: m_Enabled-last m_GameObject.path_id");
+        expect(mb_enabled.enabled, "mb remainder: m_Enabled-last m_Enabled");
+        expect(mb_enabled.raw == managed_after_enabled.buf,
+               "mb remainder: m_Enabled-last consumes 4-byte alignment and preserves exact remainder");
     }
 
     // 9. Program::run_bound_fields() vs run_fields() when the last matched top-level child is an aligned
@@ -2285,6 +2327,290 @@ void test_monobehaviour_embedded_typetree_remainder() {
                    "run_bound_fields() finishes bound struct + alignment and leaves trailing unbound root field");
             expect_eq(r_bound.i32(), static_cast<int32_t>(0xCAFEBABE),
                       "run_bound_fields() remainder begins at exact trailing root field");
+        }
+    }
+
+    // 10. Unaligned SubHeader (meta_flag = 0) with trailing unbound fixed-size subfield + fixed-size
+    //     trailing unbound root field: emit_skip() must not coalesce across bound_root_ops_ (both
+    //     FieldKind::Struct and dotted-path `inside` cases).
+    {
+        TypeTree t;
+        t.class_id = 1098;
+        t.add_node(0, "UnalignedHeaderWithTail", "Base", -1, 0, 1, 0);
+        t.add_node(1, "SubHeader", "m_Header", 8, 0, 1, 0);
+        t.add_node(2, "int", "version", 4, 0, 1, 0);
+        t.add_node(2, "int", "reserved", 4, 0, 1, 0);
+        t.add_node(1, "int", "m_Payload", 4, 0, 1, 0);
+        expect(t.finish(), "mb remainder: UnalignedHeaderWithTail tree finishes");
+
+        ByteWriter w(false);
+        w.i32(42);          // m_Header.version
+        w.i32(0x11223344);  // m_Header.reserved (unbound subfield)
+        w.i32(0xCAFEBABE);  // m_Payload (unbound root field)
+
+        // 10a. Bound via FieldKind::Struct.
+        struct SubOut { int32_t version = 0; };
+        struct StructRootOut { SubOut header; };
+        static const Field kSubFields[] = {RADICAL_SER_FIELD(SubOut, "version", I32, version)};
+        static const FieldTable kSubTable = {"UnalignedSub", kSubFields, 1};
+        static const Field kStructRootFields[] = {RADICAL_SER_STRUCT(StructRootOut, "m_Header", header, &kSubTable)};
+        static const FieldTable kStructRootTable = {"UnalignedStructRoot", kStructRootFields, 1};
+
+        auto prog_struct = Program::compile(t, kStructRootTable, nullptr);
+        expect(prog_struct != nullptr, "mb remainder: unaligned Struct Program::compile succeeds");
+        if (prog_struct) {
+            StructRootOut o_bound;
+            ByteReader r_bound(w.buf.data(), w.buf.size(), false);
+            expect(prog_struct->run_bound_fields(r_bound, &o_bound, 0) && o_bound.header.version == 42 &&
+                       r_bound.pos() == 8 && r_bound.remaining() == 4,
+                   "unaligned Struct run_bound_fields() does not coalesce trailing unbound root SkipFixed");
+            expect_eq(r_bound.i32(), static_cast<int32_t>(0xCAFEBABE),
+                      "unaligned Struct run_bound_fields() leaves all 4 bytes of m_Payload in remainder");
+
+            StructRootOut o_full;
+            ByteReader r_full(w.buf.data(), w.buf.size(), false);
+            expect(prog_struct->run(r_full, &o_full, 0) && o_full.header.version == 42 && r_full.remaining() == 0,
+                   "unaligned Struct run() still consumes full object");
+        }
+
+        // 10b. Bound via dotted path (`inside` branch in compile_children).
+        struct DottedRootOut { int32_t version = 0; };
+        static const Field kDottedFields[] = {RADICAL_SER_FIELD(DottedRootOut, "m_Header.version", I32, version)};
+        static const FieldTable kDottedTable = {"UnalignedDottedRoot", kDottedFields, 1};
+
+        auto prog_dotted = Program::compile(t, kDottedTable, nullptr);
+        expect(prog_dotted != nullptr, "mb remainder: unaligned dotted-path Program::compile succeeds");
+        if (prog_dotted) {
+            DottedRootOut o_bound;
+            ByteReader r_bound(w.buf.data(), w.buf.size(), false);
+            expect(prog_dotted->run_bound_fields(r_bound, &o_bound, 0) && o_bound.version == 42 &&
+                       r_bound.pos() == 8 && r_bound.remaining() == 4,
+                   "unaligned dotted-path run_bound_fields() does not coalesce trailing unbound root SkipFixed");
+            expect_eq(r_bound.i32(), static_cast<int32_t>(0xCAFEBABE),
+                      "unaligned dotted-path run_bound_fields() leaves all 4 bytes of m_Payload in remainder");
+
+            DottedRootOut o_full;
+            ByteReader r_full(w.buf.data(), w.buf.size(), false);
+            expect(prog_dotted->run(r_full, &o_full, 0) && o_full.version == 42 && r_full.remaining() == 0,
+                   "unaligned dotted-path run() still consumes full object");
+        }
+    }
+
+    // 11. Root-node kAlignFlag + unaligned last bound field (UInt8): stripped and embedded trees must
+    //     produce identical remainders in run_bound_fields(), while run() still honors root alignment at EOF.
+    {
+        TypeTree t_stripped;
+        t_stripped.class_id = 1097;
+        t_stripped.add_node(0, "AlignedRoot", "Base", -1, kAlignFlag, 1, 0);
+        t_stripped.add_node(1, "UInt8", "m_Tag", 1, 0, 1, 0);
+        expect(t_stripped.finish(), "mb remainder: AlignedRoot stripped tree finishes");
+
+        TypeTree t_embedded;
+        t_embedded.class_id = 1097;
+        t_embedded.add_node(0, "AlignedRoot", "Base", -1, kAlignFlag, 1, 0);
+        t_embedded.add_node(1, "UInt8", "m_Tag", 1, 0, 1, 0);
+        t_embedded.add_node(1, "UInt8", "m_Extra0", 1, 0, 1, 0);
+        t_embedded.add_node(1, "UInt8", "m_Extra1", 1, 0, 1, 0);
+        t_embedded.add_node(1, "UInt8", "m_Extra2", 1, 0, 1, 0);
+        t_embedded.add_node(1, "int", "m_ExtraInt", 4, 0, 1, 0);
+        expect(t_embedded.finish(), "mb remainder: AlignedRoot embedded tree finishes");
+
+        struct TagOut { uint8_t tag = 0; };
+        static const Field kTagFields[] = {RADICAL_SER_FIELD(TagOut, "m_Tag", U8, tag)};
+        static const FieldTable kTagTable = {"AlignedRoot", kTagFields, 1};
+
+        ByteWriter w(false);
+        w.u8(0x5A);  // m_Tag
+        w.u8(0x11);  // m_Extra0
+        w.u8(0x22);  // m_Extra1
+        w.u8(0x33);  // m_Extra2
+        w.i32(0x44556677);
+
+        auto p_stripped = Program::compile(t_stripped, kTagTable, nullptr);
+        auto p_embedded = Program::compile(t_embedded, kTagTable, nullptr);
+        expect(p_stripped != nullptr && p_embedded != nullptr, "mb remainder: AlignedRoot programs compile");
+        if (p_stripped && p_embedded) {
+            TagOut os, oe;
+            ByteReader rs(w.buf.data(), w.buf.size(), false);
+            ByteReader re(w.buf.data(), w.buf.size(), false);
+            expect(p_stripped->run_bound_fields(rs, &os, 0) && os.tag == 0x5A && rs.pos() == 1,
+                   "root kAlignFlag stripped run_bound_fields() does not mutate/align last bound op");
+            expect(p_embedded->run_bound_fields(re, &oe, 0) && oe.tag == 0x5A && re.pos() == 1,
+                   "root kAlignFlag embedded run_bound_fields() stops at same byte offset");
+            std::vector<uint8_t> rem_s(rs.cursor(), rs.cursor() + rs.remaining());
+            std::vector<uint8_t> rem_e(re.cursor(), re.cursor() + re.remaining());
+            expect(rem_s == rem_e && rem_s.size() == 7 && rem_s[0] == 0x11 && rem_s[1] == 0x22 && rem_s[2] == 0x33,
+                   "root kAlignFlag stripped and embedded trees yield identical remainder");
+
+            // run_fields() also skips the trailing Align op on the stripped tree.
+            TagOut of;
+            ByteReader rf(w.buf.data(), w.buf.size(), false);
+            expect(p_stripped->run_fields(rf, &of, 0) && of.tag == 0x5A && rf.pos() == 1,
+                   "root kAlignFlag stripped run_fields() trims trailing Align op");
+
+            // run() on the stripped tree still executes root kAlignFlag to 4-byte boundary.
+            const uint8_t padded_obj[4] = {0x5A, 0x00, 0x00, 0x00};
+            TagOut orun;
+            ByteReader rrun(padded_obj, sizeof(padded_obj), false);
+            expect(p_stripped->run(rrun, &orun, 0) && orun.tag == 0x5A && rrun.pos() == 4 && rrun.remaining() == 0,
+                   "root kAlignFlag stripped run() still executes root alignment at EOF");
+        }
+    }
+
+    // 12. Format < 16 (format = 15) SerializedFile with two negative class_id MonoBehaviour types
+    //     (-1, -2) having distinct embedded TypeTrees: verify non-aliasing in layout_for_type() and
+    //     accurate remainder on both.
+    {
+        auto write_typetree_blob_v15 = [](ByteWriter& w, const TypeTree& tree) {
+            w.i32(static_cast<int32_t>(tree.nodes.size()));
+            w.i32(static_cast<int32_t>(tree.strings.size()));
+            for (size_t i = 0; i < tree.nodes.size(); ++i) {
+                const TypeNode& n = tree.nodes[i];
+                w.i16(n.version);
+                w.u8(n.level);
+                w.u8(n.type_flags);
+                w.u32(n.type);
+                w.u32(n.name);
+                w.i32(n.byte_size);
+                w.i32(static_cast<int32_t>(i));
+                w.u32(n.meta_flag);
+            }
+            w.raw(tree.strings.data(), tree.strings.size());
+        };
+
+        // Type -1: standard MonoBehaviour base (with m_Name) + int m_Score.
+        TypeTree t_neg1;
+        add_mb_base_nodes(t_neg1, /*with_name=*/true, /*with_editor_fields=*/false);
+        t_neg1.class_id = -1;
+        t_neg1.add_node(1, "int", "m_Score", 4, 0, 1, 0);
+        expect(t_neg1.finish(), "mb remainder v15: t_neg1 finishes");
+
+        // Type -2: editor-style MonoBehaviour base (extra leading/trailing fields) + string m_Tag + int m_Rank.
+        // Distinct layout guarantees aliasing with -1 would corrupt both header and remainder.
+        TypeTree t_neg2;
+        add_mb_base_nodes(t_neg2, /*with_name=*/true, /*with_editor_fields=*/true);
+        t_neg2.class_id = -2;
+        add_string_node(t_neg2, 1, "m_Tag");
+        t_neg2.add_node(1, "int", "m_Rank", 4, 0, 1, 0);
+        expect(t_neg2.finish(), "mb remainder v15: t_neg2 finishes");
+
+        ByteWriter rem_neg1(false);
+        rem_neg1.i32(9001);
+        ByteWriter rem_neg2(false);
+        rem_neg2.aligned_string("v15-tag");
+        rem_neg2.i32(77);
+
+        const std::string n1 = "V15ScriptOne";
+        const std::string n2 = "V15ScriptTwo";
+        const std::string ed2 = "V15Asm::TypeTwo";
+        const std::vector<uint8_t> p1 = make_obj_bytes(0, 8101, true, 0, 9101, &n1, rem_neg1.buf);
+        const std::vector<uint8_t> p2 = make_obj_bytes(0, 8102, false, 0, 9102, &n2, rem_neg2.buf, &ed2);
+
+        // Assemble format-15 SerializedFile (20-byte BE header + LE metadata + data).
+        ByteWriter f15(false);
+        f15.buf.resize(20, 0);
+        f15.cstr("5.4.0f3");  // unity_version
+        f15.i32(19);          // platform
+        f15.boolean(true);    // enable_type_tree
+
+        // Types table: class_id -1 and -2 (each has 16-byte script_id + 16-byte old_type_hash + v15 TypeTree).
+        f15.i32(2);
+        const TypeTree* v15_trees[2] = {&t_neg1, &t_neg2};
+        for (int ti = 0; ti < 2; ++ti) {
+            f15.i32(v15_trees[ti]->class_id);  // -1, -2
+            uint8_t sid[16];
+            for (int k = 0; k < 16; ++k) sid[k] = static_cast<uint8_t>(0xA0 + ti * 16 + k);
+            f15.raw(sid, 16);
+            f15.raw(v15_trees[ti]->layout_hash(), 16);
+            write_typetree_blob_v15(f15, *v15_trees[ti]);
+        }
+
+        // Object table (format 15: align4, i64 path_id, u32 start, u32 size, i32 type_id, u16 class_id, i16 script_idx, u8 stripped).
+        const uint32_t off1 = 0;
+        const uint32_t off2 = static_cast<uint32_t>((p1.size() + 7u) & ~size_t(7));
+        f15.i32(2);
+        // Object 1 (type_id = -1, class_id = 114, script_type_index = 0)
+        f15.align(4);
+        f15.i64(401);
+        f15.u32(off1);
+        f15.u32(static_cast<uint32_t>(p1.size()));
+        f15.i32(-1);
+        f15.u16(static_cast<uint16_t>(unity::MonoBehaviour::kClassId));
+        f15.i16(0);
+        f15.u8(0);
+        // Object 2 (type_id = -2, class_id = 114, script_type_index = 1)
+        f15.align(4);
+        f15.i64(402);
+        f15.u32(off2);
+        f15.u32(static_cast<uint32_t>(p2.size()));
+        f15.i32(-2);
+        f15.u16(static_cast<uint16_t>(unity::MonoBehaviour::kClassId));
+        f15.i16(1);
+        f15.u8(0);
+
+        // Scripts table (2 scripts).
+        f15.i32(2);
+        f15.i32(0); f15.align(4); f15.i64(9101);
+        f15.i32(0); f15.align(4); f15.i64(9102);
+        // Externals (0) + user_info.
+        f15.i32(0);
+        f15.cstr("synthetic-v15");
+
+        const uint32_t meta15_size = static_cast<uint32_t>(f15.buf.size() - 20);
+        f15.align(16);
+        const uint32_t data15_off = static_cast<uint32_t>(f15.buf.size());
+        f15.raw(p1.data(), p1.size());
+        if (f15.buf.size() < data15_off + off2) f15.buf.resize(data15_off + off2, 0);
+        f15.raw(p2.data(), p2.size());
+
+        ByteWriter hdr15(true);
+        hdr15.u32(meta15_size);
+        hdr15.u32(static_cast<uint32_t>(f15.buf.size()));
+        hdr15.u32(15);
+        hdr15.u32(data15_off);
+        hdr15.u8(0); hdr15.u8(0); hdr15.u8(0); hdr15.u8(0);
+        std::memcpy(f15.buf.data(), hdr15.buf.data(), 20);
+
+        // Mount into an AssetDatabase via a UnityFS bundle to exercise SerializedFile + AssetDatabase end-to-end.
+        const std::vector<uint8_t> b15_bytes = build_unityfs_lz4_bundle(
+            {{"CAB-v15-mb", 4, f15.buf}}, 16 * 1024, /*info_at_end=*/false, /*pad_data_start=*/false);
+        std::string err15;
+        auto b15 = Bundle::open(std::make_shared<MemoryFile>(b15_bytes), &err15);
+        expect(b15 != nullptr, "mb remainder v15: bundle opens (" + err15 + ")");
+        if (b15) {
+            expect(db.mount_bundle(b15), "mb remainder v15: mount_bundle succeeds");
+            SerializedFile* sf15 = db.file("CAB-v15-mb");
+            expect(sf15 != nullptr && sf15->format() == 15u, "mb remainder v15: opens format-15 SerializedFile");
+            if (sf15) {
+                const ObjectInfo* o1 = sf15->find(401);
+                const ObjectInfo* o2 = sf15->find(402);
+                expect(o1 && o2, "mb remainder v15: finds both negative-class_id MonoBehaviours");
+                if (o1 && o2) {
+                    expect_eq(sf15->object_type_index(*o1), 0, "mb remainder v15: o1 type_index == 0");
+                    expect_eq(sf15->object_type_index(*o2), 1, "mb remainder v15: o2 type_index == 1");
+                    expect_eq(sf15->object_class_id(*o1), unity::MonoBehaviour::kClassId, "mb remainder v15: o1 class_id == 114");
+                    expect_eq(sf15->object_class_id(*o2), unity::MonoBehaviour::kClassId, "mb remainder v15: o2 class_id == 114");
+
+                    const TypeLayout& l1 = sf15->layout(*o1);
+                    const TypeLayout& l2 = sf15->layout(*o2);
+                    expect(l1.source == TypeLayout::Source::Embedded && l2.source == TypeLayout::Source::Embedded,
+                           "mb remainder v15: both use embedded TypeTrees");
+                    expect(l1.tree != nullptr && l2.tree != nullptr && l1.tree != l2.tree,
+                           "mb remainder v15: layout_for_type() does not alias negative class_id types");
+
+                    unity::MonoBehaviour mb1, mb2;
+                    expect(db.load(db.find(sf15, 401), mb1), "mb remainder v15: load(401) succeeds");
+                    expect_eq(mb1.name, n1, "mb remainder v15: mb1 m_Name");
+                    expect(mb1.enabled, "mb remainder v15: mb1 m_Enabled");
+                    expect(mb1.raw == rem_neg1.buf, "mb remainder v15: mb1 exact remainder");
+
+                    expect(db.load(db.find(sf15, 402), mb2), "mb remainder v15: load(402) succeeds");
+                    expect_eq(mb2.name, n2, "mb remainder v15: mb2 m_Name");
+                    expect(!mb2.enabled, "mb remainder v15: mb2 m_Enabled == false");
+                    expect_eq(mb2.editor_class_identifier, ed2, "mb remainder v15: mb2 m_EditorClassIdentifier");
+                    expect(mb2.raw == rem_neg2.buf, "mb remainder v15: mb2 exact remainder");
+                }
+            }
         }
     }
 }

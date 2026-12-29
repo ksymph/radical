@@ -456,7 +456,7 @@ const TypeLayout& SerializedFile::layout_for_type(int32_t type_index, int32_t cl
     }
     l.source = TypeLayout::Source::Schema;
     if (t && format_ >= 13) {
-        const bool script = (t->class_id == kMonoBehaviour || t->class_id < 0) && t->script_type_index >= 0;
+        const bool script = (t->class_id == kMonoBehaviour && t->script_type_index >= 0) || t->class_id < 0;
         l.hash_ok = !script && std::memcmp(l.tree->layout_hash(), t->old_type_hash, 16) == 0;
         // Once per class and schema, not per file: every file holding the class says the same. The hash is the
         // whole tree's (names, types, versions, flags), so a schema can still read the objects field for field
