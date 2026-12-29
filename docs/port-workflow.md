@@ -19,7 +19,23 @@ Look for a reference port that solved a similar problem.
 
 Build an offline package with store integration disabled in the port. [PlatformStubs](../tools/recovered/repairs/PlatformStubs.cs) can help remove dependencies. Check what callers expect from a replacement. A default return value can leave the game waiting for a service forever.
 
-Before playtesting, [audit Unity icalls](../tools/audit_icalls.py) for PC and any other target you plan to test. Trace missing or stubbed calls to game code and fix critical gaps. For IL2CPP, check recovery failures on the same paths. Follow [Radical's run and content rules](../AGENTS.md). Use the port's verified offline build for hidden, muted, frame-limited runs. Never launch the game's shipped executable or GameAssembly.
+### Audit Unity icalls
+
+Before playtesting, [audit the generated dn2cpp sources](../tools/audit_icalls.py) for PC and any other target you plan to test. From the port checkout with Radical alongside it, this checks a Windows x64 Release build with default CMake options.
+
+```sh
+python -I ../radical/tools/audit_icalls.py --cpp-dir work/recovered/x64-release-dn2cpp/il2cpp/cpp --no-physics3d --no-navmesh
+```
+
+PC packaging leaves the C++ in `<work>/recovered/<arch>-<config>-dn2cpp/il2cpp/cpp`. Use the pipeline's `--work` directory, architecture and lowercase configuration (`release` or `master`). The PC package under `recovered-build/` holds the game library and metadata.
+
+The audit defaults both features **on**. CMake and the Vita pack default both **off**. Omit `--no-physics3d` when `RADICAL_PHYSICS3D` is enabled and omit `--no-navmesh` when `RADICAL_NAVMESH` is enabled. PC always includes basic navigation bindings. Vita omits them when navigation is off. Each audit applies one pair of settings to both platforms, so repeat it for `vita.physics3d` and `vita.navmesh` if they differ from PC.
+
+By default, a referenced binding available only on PC causes a parity failure. A successful exit can still list signature mismatches and unimplemented calls. Trace missing or stubbed calls to game code and fix critical gaps. For IL2CPP, check recovery failures on the same paths.
+
+### Run the offline build
+
+Follow [Radical's run and content rules](../AGENTS.md). Use the port's verified offline build for hidden, muted, frame-limited runs. Never launch the game's shipped executable or GameAssembly.
 
 Check what changed in the game. Choose a short way to reproduce the behavior and capture the evidence that best shows it. The [run harness](run-harness.md) supports input replay, screenshots and traces. Keep game-specific routes and assertions in the port.
 
