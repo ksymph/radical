@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Formatters.Binary;
@@ -399,6 +400,14 @@ namespace RadicalBridgeTest
     public class Finalizable
     {
         ~Finalizable() { System.Threading.Interlocked.Increment(ref GameBehaviour.FinalizedCount); }
+    }
+
+    // Typeof-only generic definition (never statically closed) used to exercise runtime
+    // template synthesis in Assembly.GetType while verifying illegal pointer/byref/void
+    // generic arguments are rejected.
+    public class TypeofOnlyMarker<T>
+    {
+        public int Tag;
     }
 
     // A value type with an instance method that writes its receiver and a by-ref argument.
@@ -836,6 +845,133 @@ namespace RadicalBridgeTest
             if (!dictOic.TryGetValue("CONTENTCATALOGDATA", out vOic) || vOic != 77) return 141;
             if (StringComparer.OrdinalIgnoreCase.GetHashCode("ContentCatalogData") !=
                 StringComparer.OrdinalIgnoreCase.GetHashCode("contentcatalogdata")) return 142;
+
+            return 0;
+        }
+
+        // Assembly.GetType / Assembly.CreateInstance / Activator.CreateInstance(asm, type)
+        // type-forwarder and strict assembly-scoping regression probe.
+        public static int AssemblyGetTypeForwardersProbe()
+        {
+            Assembly mscorlib = Assembly.Load("mscorlib");
+            Assembly self = typeof(GameBehaviour).Assembly;
+            if (mscorlib == null || self == null) return 1;
+
+            // Retain nested generic definition & closed generic used by the lookup assertions.
+            Type listOpen = typeof(List<>);
+            Type listStr = typeof(List<string>);
+            Type listEnum = typeof(List<>.Enumerator);
+            Type strArr = typeof(string[]);
+            Type intPtr = typeof(int).MakePointerType();
+            Type strByRef = typeof(string).MakeByRefType();
+
+            // 1. Forwarded primitive / reference types out of facade mscorlib.
+            if (mscorlib.GetType("System.String") != typeof(string)) return 10;
+            if (mscorlib.GetType("System.String", false) != typeof(string)) return 11;
+            if (mscorlib.GetType("System.String", true) != typeof(string)) return 12;
+            if (mscorlib.GetType("system.string", false, true) != typeof(string)) return 13;
+            if (mscorlib.GetType("system.string", true, true) != typeof(string)) return 14;
+            if (mscorlib.GetType("system.string", false, false) != null) return 15;
+            if (mscorlib.GetType("System.Int32") != typeof(int)) return 16;
+            if (mscorlib.GetType("system.int32", true, true) != typeof(int)) return 17;
+
+            // 2. Forwarded open generic, nested type of forwarded outer type, array, pointer, byref, closed generic.
+            if (mscorlib.GetType("System.Collections.Generic.List`1") != listOpen) return 20;
+            if (mscorlib.GetType("system.collections.generic.list`1", false, true) != listOpen) return 21;
+            if (mscorlib.GetType("System.Collections.Generic.List`1+Enumerator") != listEnum) return 22;
+            if (mscorlib.GetType("system.collections.generic.list`1+enumerator", false, true) != listEnum) return 23;
+            if (mscorlib.GetType("System.String[]") != strArr) return 24;
+            if (mscorlib.GetType("system.string[]", false, true) != strArr) return 25;
+            if (mscorlib.GetType("System.Int32*") != intPtr) return 26;
+            if (mscorlib.GetType("System.String&") != strByRef) return 27;
+            if (mscorlib.GetType("System.Int32&&") != null) return 28;
+            if (mscorlib.GetType("System.Int32&[]") != null) return 29;
+            if (mscorlib.GetType("System.Int32&*") != null) return 120;
+            if (mscorlib.GetType("System.Void[]") != null) return 121;
+            if (mscorlib.GetType("System.Int32[*]") != null) return 122;
+            if (mscorlib.GetType("System.Int32[,]") != typeof(int[,])) return 123;
+            if (mscorlib.GetType("System.Int32*[]") != intPtr.MakeArrayType()) return 124;
+            if (mscorlib.GetType("System.Collections.Generic.List`1[[System.String, mscorlib]]") != listStr) return 30;
+            if (mscorlib.GetType("System.Collections.Generic.List`1[System.String]") != listStr) return 31;
+            if (mscorlib.GetType("System.Collections.Generic.List`1[System.Int32*]") != null) return 32;
+            if (mscorlib.GetType("System.Collections.Generic.List`1[System.Int32&]") != null) return 33;
+            if (mscorlib.GetType("System.Collections.Generic.List`1[System.Void]") != null) return 34;
+
+            // Runtime-template typeof-only generic: valid argument synthesizes and round-trips,
+            // while pointer, byref, and Void arguments must be rejected rather than synthesized.
+            Type markerOpen = typeof(TypeofOnlyMarker<>);
+            Type markerStr = markerOpen.MakeGenericType(typeof(string));
+            if (markerStr == null || self.GetType("RadicalBridgeTest.TypeofOnlyMarker`1[[System.String, mscorlib]]") != markerStr) return 35;
+            if (self.GetType("RadicalBridgeTest.TypeofOnlyMarker`1[[System.Int32*, mscorlib]]") != null) return 36;
+            if (self.GetType("RadicalBridgeTest.TypeofOnlyMarker`1[[System.Int32&, mscorlib]]") != null) return 37;
+            if (self.GetType("RadicalBridgeTest.TypeofOnlyMarker`1[[System.Void, mscorlib]]") != null) return 38;
+
+            // 3. Assembly.CreateInstance and Activator.CreateInstance(asmName, typeName) through facade mscorlib.
+            // Touch Activator.CreateInstance(typeof(MemoryStream), object[]) so --trim-reflection retains
+            // MemoryStream..ctor() for args-based reflection activation.
+            if (!(Activator.CreateInstance(typeof(MemoryStream), new object[0]) is MemoryStream)) return 39;
+            object msObj1 = mscorlib.CreateInstance("System.IO.MemoryStream");
+            if (msObj1 == null || msObj1.GetType() != typeof(MemoryStream)) return 40;
+            object msObj2 = mscorlib.CreateInstance("system.io.memorystream", true);
+            if (msObj2 == null || msObj2.GetType() != typeof(MemoryStream)) return 41;
+            object intObj = mscorlib.CreateInstance("System.Int32");
+            if (!(intObj is int) || (int)intObj != 0) return 42;
+            var handle = Activator.CreateInstance("mscorlib", "System.IO.MemoryStream");
+            object unwrapped = handle != null ? handle.Unwrap() : null;
+            if (unwrapped == null || unwrapped.GetType() != typeof(MemoryStream)) return 43;
+            var intHandle = Activator.CreateInstance("mscorlib", "System.Int32");
+            object unwrappedInt = intHandle != null ? intHandle.Unwrap() : null;
+            if (!(unwrappedInt is int) || (int)unwrappedInt != 0) return 44;
+
+            // 4. Local types in receiver assembly still resolve normally.
+            if (self.GetType("RadicalBridgeTest.GameBehaviour") != typeof(GameBehaviour)) return 50;
+            if (self.GetType("radicalbridgetest.gamebehaviour", false, true) != typeof(GameBehaviour)) return 51;
+            if (self.GetType("RadicalBridgeTest.FullSavePayload+NestedEntry") != typeof(FullSavePayload.NestedEntry)) return 52;
+
+            // 5. Strict assembly scoping: non-facade assembly MUST NOT leak CoreLib types.
+            if (self.GetType("System.String") != null) return 60;
+            if (self.GetType("System.String[]") != null) return 61;
+            if (self.GetType("System.Int32*") != null) return 62;
+            if (self.GetType("System.String&") != null) return 63;
+            if (self.GetType("System.Collections.Generic.List`1") != null) return 64;
+            if (self.GetType("System.Collections.Generic.List`1[[System.String, mscorlib]]") != null) return 65;
+            if (self.CreateInstance("System.Object") != null) return 66;
+            if (mscorlib.GetType("RadicalBridgeTest.GameBehaviour") != null) return 67;
+
+            // 6. Cross-assembly / top-level assembly qualifiers MUST NOT escape receiver assembly.
+            if (self.GetType("System.String, System.Private.CoreLib") != null) return 70;
+            if (self.GetType("System.String, mscorlib") != null) return 71;
+            if (mscorlib.GetType("RadicalBridgeTest.GameBehaviour, UnityBridgeTest") != null) return 72;
+            if (mscorlib.GetType("System.String, mscorlib") != null) return 73;
+            if (self.GetType("RadicalBridgeTest.GameBehaviour, UnityBridgeTest") != null) return 74;
+            if (self.CreateInstance("System.String, mscorlib") != null) return 75;
+
+            // 7. throwOnError: true throws TypeLoadException on missing/unscoped types and
+            // ArgumentException on top-level assembly qualifiers (matching .NET).
+            bool threw = false;
+            try { self.GetType("System.String", true); }
+            catch (TypeLoadException) { threw = true; }
+            if (!threw) return 80;
+
+            threw = false;
+            try { mscorlib.GetType("RadicalBridgeTest.GameBehaviour", true); }
+            catch (TypeLoadException) { threw = true; }
+            if (!threw) return 81;
+
+            threw = false;
+            try { self.GetType("System.String, System.Private.CoreLib", true); }
+            catch (ArgumentException) { threw = true; }
+            if (!threw) return 82;
+
+            threw = false;
+            try { mscorlib.GetType("RadicalBridgeTest.GameBehaviour, UnityBridgeTest", true); }
+            catch (ArgumentException) { threw = true; }
+            if (!threw) return 83;
+
+            threw = false;
+            try { Activator.CreateInstance("UnityBridgeTest", "System.String, mscorlib"); }
+            catch (ArgumentException) { threw = true; }
+            if (!threw) return 84;
 
             return 0;
         }

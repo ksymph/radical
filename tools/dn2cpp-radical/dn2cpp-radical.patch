@@ -2254,10 +2254,20 @@ index 7aca11e..4fc1bcf 100644
  
  // ---- Math/MathF.Round(value, digits, mode) ----
 diff --git a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
-index 163165a..6134ea9 100644
+index 163165a..a022588 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
 +++ b/runtime/core/intrinsics/dn2cpp_system_reflection.cpp
-@@ -1783,6 +1783,113 @@ static bool dn2cpp_type_parent_eq(const char* candidate, const char* parentName,
+@@ -621,7 +621,8 @@ static const Dn2CppTypeInfo* dn2cpp_try_synthesize_generic(
+     if (row == nullptr || row->argCount != argc)
+         return nullptr;
+     for (int32_t i = 0; i < argc; i++)
+-        if (args[i] == nullptr || dn2cpp_type_contains_generic_parameters(args[i]) || dn2cpp_type_metadata_only(args[i]))
++        if (args[i] == nullptr || args[i] == &dn2cpp_void_type || dn2cpp_signature_kind(args[i]) != 0
++            || dn2cpp_type_contains_generic_parameters(args[i]) || dn2cpp_type_metadata_only(args[i]))
+             return nullptr;
+     std::lock_guard<std::mutex> lock(g_synth_mtx);
+     return dn2cpp_synthesize_instantiation(row, args);
+@@ -1783,6 +1784,113 @@ static bool dn2cpp_type_parent_eq(const char* candidate, const char* parentName,
          || (std::strncmp(candidate, parentName, parentLen) == 0 && candidate[parentLen] == '+');
  }
  
@@ -2371,7 +2381,7 @@ index 163165a..6134ea9 100644
  static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* name, size_t len,
      int32_t ignoreCase, const char* assembly, const char* parentName,
      const char* parentAssembly, int32_t depth, bool canonicalParentsOnly)
-@@ -1790,26 +1897,21 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
+@@ -1790,26 +1898,21 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
      if (depth > 16)
          return nullptr;
      size_t parentLen = parentName == nullptr ? 0 : std::strlen(parentName);
@@ -2406,7 +2416,7 @@ index 163165a..6134ea9 100644
          int32_t token = row.type->reflection().metadataToken;
          if (found == nullptr || row.caseFoldRank() > lastRank
              || (row.caseFoldRank() == lastRank && token > 0 && token < firstToken))
-@@ -1818,6 +1920,17 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
+@@ -1818,6 +1921,17 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
              firstToken = token > 0 ? token : INT32_MAX;
              lastRank = row.caseFoldRank();
          }
@@ -2424,7 +2434,7 @@ index 163165a..6134ea9 100644
      }
      if (found == nullptr)
          for (const Dn2CppDynTypeReg* e = dn2cpp_type_registry_dynamic_head(); e != nullptr; e = e->next)
-@@ -1829,23 +1942,38 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
+@@ -1829,23 +1943,38 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_in_assembly(const char* n
                  return e->type;
      const Dn2CppTypeForwarder* forward = nullptr;
      int32_t forwardRank = -1;
@@ -2459,19 +2469,207 @@ index 163165a..6134ea9 100644
 +        if (const std::vector<int32_t>* rows = dn2cpp_type_forwarders_named(forwarders, forwarderCount, name, len))
 +            for (int32_t i : *rows)
 +                considerForwarder(i);
-     }
++    }
 +    else
 +    {
 +        for (int32_t i = 0; i < forwarderCount; i++)
 +            considerForwarder(i);
-+    }
+     }
 +    if (found == nullptr && forward == nullptr && depth == 0 && dn2cpp_type_assembly_eq(assembly, "UnityEngine")
 +        && (parentAssembly == nullptr || dn2cpp_type_assembly_eq(parentAssembly, "UnityEngine")))
 +        return dn2cpp_type_registry_find_in_unity_modules(name, len, ignoreCase, parentName, canonicalParentsOnly);
      if (forward == nullptr || forwardRank <= lastRank
          || dn2cpp_type_assembly_eq(forward->targetAssembly, assembly))
          return found;
-@@ -5464,6 +5592,12 @@ Dn2CppMethodRef* dn2cpp_type_get_method_full(Dn2CppType* t, Dn2CppString* name,
+@@ -1893,6 +2022,10 @@ static const Dn2CppTypeInfo* dn2cpp_type_registry_find_nested(const char* name,
+                 parentName = dn2cpp_type_registry[i].plain_name();
+                 break;
+             }
++        for (const Dn2CppDynTypeReg* e = dn2cpp_type_registry_dynamic_head();
++             parentName == nullptr && e != nullptr; e = e->next)
++            if (e->type == chosen)
++                parentName = e->name;
+         if (parentName == nullptr)
+             return nullptr;
+         const char* next = static_cast<const char*>(std::memchr(name + cut + 1, '+', len - cut - 1));
+@@ -1978,28 +2111,20 @@ public:
+     }
+ };
+ 
+-static const Dn2CppTypeInfo* dn2cpp_check_loaded_type(const Dn2CppTypeInfo* ti, const char* owningAssembly)
++const Dn2CppTypeInfo* dn2cpp_validate_type_load(const Dn2CppTypeInfo* ti)
+ {
+     if (ti == nullptr || !g_validate_type_loads.load(std::memory_order_acquire))
+         return ti;
+-    // Assembly.GetType discards foreign results before exposing their dependencies.
+-    if (owningAssembly != nullptr && std::strcmp(dn2cpp_ti_assembly_name(ti), owningAssembly) != 0)
+-        return nullptr;
+     Dn2CppTypeLoadValidation validation;
+     validation.load(ti);
+     return ti;
+ }
+ 
+-const Dn2CppTypeInfo* dn2cpp_validate_type_load(const Dn2CppTypeInfo* ti)
+-{
+-    return dn2cpp_check_loaded_type(ti, nullptr);
+-}
+-
+ // Resolves plain registry names and structurally composed CLR spellings.
+ static const Dn2CppTypeInfo* dn2cpp_resolve_type_name(const char* s, size_t len, int depth = 0,
+     int32_t ignoreCase = 0, const char* callerAssembly = nullptr,
+     const char* forcedAssembly = nullptr, const char* argumentAssembly = nullptr,
+-    const char* owningAssembly = nullptr)
++    bool allowAssemblyQualifier = true)
+ {
+     // The nesting a REAL name can carry is the type graph's, which is shallow; the
+     // string is caller-supplied, so cap the recursion rather than the input.
+@@ -2009,26 +2134,34 @@ static const Dn2CppTypeInfo* dn2cpp_resolve_type_name(const char* s, size_t len,
+     size_t comma = dn2cpp_name_top_comma(s, len);
+     std::string requestedAssembly;
+     const char* requested = forcedAssembly;
+-    if (callerAssembly != nullptr && comma < len)
+-    {
+-        size_t begin = comma + 1;
+-        while (begin < len && s[begin] == ' ') begin++;
+-        size_t end = begin;
+-        while (end < len && s[end] != ',') end++;
+-        while (end > begin && s[end - 1] == ' ') end--;
+-        requestedAssembly.assign(s + begin, end - begin);
+-        if (requestedAssembly.empty())
++    if (comma < len)
++    {
++        if (!allowAssemblyQualifier)
+             return nullptr;
+-        requested = requestedAssembly.c_str();
++        if (callerAssembly != nullptr)
++        {
++            size_t begin = comma + 1;
++            while (begin < len && s[begin] == ' ') begin++;
++            size_t end = begin;
++            while (end < len && s[end] != ',') end++;
++            while (end > begin && s[end - 1] == ' ') end--;
++            requestedAssembly.assign(s + begin, end - begin);
++            if (requestedAssembly.empty())
++                return nullptr;
++            requested = requestedAssembly.c_str();
++        }
+     }
+     len = comma;
+     while (len > 0 && s[len - 1] == ' ') len--;
+     if (len == 0)
+         return nullptr;
+-    // Peel array suffixes iteratively. A long jagged array is still flat input
++    // Peel compound suffixes iteratively: optional trailing '&', then any mix of
++    // '*' and array suffixes ('[]', '[*]', '[,]'). A long chain is still flat input
+     // for this parser; only nested generic arguments need recursion.
+     const auto suffixStart = [s](size_t end)
+     {
++        if (end > 0 && s[end - 1] == '*')
++            return end - 1;
+         if (end < 2 || s[end - 1] != ']')
+             return end;
+         size_t at = end - 1;
+@@ -2039,7 +2172,11 @@ static const Dn2CppTypeInfo* dn2cpp_resolve_type_name(const char* s, size_t len,
+                 at--;
+         return at > 0 && s[at - 1] == '[' ? at - 1 : end;
+     };
+-    size_t leafEnd = len;
++    size_t suffixEnd = len;
++    const bool hasByRef = suffixEnd > 0 && s[suffixEnd - 1] == '&';
++    if (hasByRef)
++        suffixEnd--;
++    size_t leafEnd = suffixEnd;
+     while (const size_t start = suffixStart(leafEnd))
+     {
+         if (start == leafEnd)
+@@ -2049,19 +2186,35 @@ static const Dn2CppTypeInfo* dn2cpp_resolve_type_name(const char* s, size_t len,
+     if (leafEnd != len)
+     {
+         const Dn2CppTypeInfo* shape = dn2cpp_resolve_type_name(
+-            s, leafEnd, depth + 1, ignoreCase, callerAssembly, requested, argumentAssembly, owningAssembly);
+-        for (size_t at = leafEnd; shape != nullptr && at < len;)
++            s, leafEnd, depth + 1, ignoreCase, callerAssembly, requested, argumentAssembly, allowAssemblyQualifier);
++        for (size_t at = leafEnd; shape != nullptr && at < suffixEnd;)
+         {
++            if (s[at] == '*')
++            {
++                shape = dn2cpp_signature_kind(shape) == 2 ? nullptr : dn2cpp_compound_type(1, 0, &shape, 1);
++                at++;
++                continue;
++            }
+             size_t close = at + 1;
+             while (s[close] != ']') // suffixStart validated this suffix
+                 close++;
++            if (shape == &dn2cpp_void_type || dn2cpp_signature_kind(shape) == 2
++                || (shape->flags & DN2CPP_TF_BYREFLIKE) != 0)
++            {
++                shape = nullptr;
++                break;
++            }
+             const bool nonSz = close != at + 1;
+             const int32_t rank = s[at + 1] == '*' ? 1 : static_cast<int32_t>(close - at);
+-            shape = dn2cpp_find_array_ti_rank(shape, rank, nonSz);
++            shape = dn2cpp_has_signature_array_element(shape)
++                ? dn2cpp_array_ti(shape, rank, nonSz)
++                : dn2cpp_find_array_ti_rank(shape, rank, nonSz);
+             at = close + 1;
+         }
++        if (shape != nullptr && hasByRef)
++            shape = dn2cpp_signature_kind(shape) == 2 ? nullptr : dn2cpp_compound_type(2, 0, &shape, 1);
+         if (shape != nullptr)
+-            return dn2cpp_check_loaded_type(shape, owningAssembly);
++            return dn2cpp_validate_type_load(shape);
+         // A separately named row may carry an unresolved element. Try its name,
+         // but do not resolve this array as though it were its generic element.
+     }
+@@ -2069,7 +2222,7 @@ static const Dn2CppTypeInfo* dn2cpp_resolve_type_name(const char* s, size_t len,
+     // resolves its definition and arguments, then reuses the retained type handle.
+     if (const Dn2CppTypeInfo* direct = dn2cpp_type_registry_find_nested(
+             s, len, ignoreCase, callerAssembly, requested))
+-        return dn2cpp_check_loaded_type(direct, owningAssembly);
++        return dn2cpp_validate_type_load(direct);
+     if (leafEnd != len)
+         return nullptr;
+     const char* open = static_cast<const char*>(std::memchr(s, '[', len));
+@@ -2081,8 +2234,8 @@ static const Dn2CppTypeInfo* dn2cpp_resolve_type_name(const char* s, size_t len,
+     if (close >= len)
+         return nullptr;
+     // Resolving the definition can fail before any argument (even a missing one).
+-    const Dn2CppTypeInfo* def = dn2cpp_check_loaded_type(
+-        dn2cpp_type_registry_find_nested(s, p, ignoreCase, callerAssembly, requested), owningAssembly);
++    const Dn2CppTypeInfo* def = dn2cpp_validate_type_load(
++        dn2cpp_type_registry_find_nested(s, p, ignoreCase, callerAssembly, requested));
+     if (def == nullptr || (def->flags & DN2CPP_TF_GENERICDEF) == 0)
+         return nullptr;
+     const Dn2CppTypeInfo* args[32];
+@@ -2102,7 +2255,7 @@ static const Dn2CppTypeInfo* dn2cpp_resolve_type_name(const char* s, size_t len,
+         if (alen >= 2 && a[0] == '[' && a[alen - 1] == ']') { a++; alen -= 2; }
+         const Dn2CppTypeInfo* at = dn2cpp_resolve_type_name(a, alen, depth + 1, ignoreCase,
+             callerAssembly, argumentAssembly, argumentAssembly);
+-        if (at == nullptr)
++        if (at == nullptr || at == &dn2cpp_void_type || dn2cpp_signature_kind(at) != 0)
+             return nullptr;
+         args[argc++] = at;
+         cur += cut + 1;
+@@ -2110,7 +2263,7 @@ static const Dn2CppTypeInfo* dn2cpp_resolve_type_name(const char* s, size_t len,
+     if (argc == 0)
+         return nullptr;
+     if (const auto* cand = dn2cpp_find_aot_instantiation(def, args, argc))
+-        return dn2cpp_check_loaded_type(cand, owningAssembly);
++        return dn2cpp_validate_type_load(cand);
+     // The typeof-only template fallback — the same relation MakeGenericType
+     // resolves on, so a GetType(t.FullName) round-trip over a synthesized
+     // instantiation answers the same pointer.
+@@ -2119,7 +2272,7 @@ static const Dn2CppTypeInfo* dn2cpp_resolve_type_name(const char* s, size_t len,
+     // never trigger conversion or bypass MakeGenericType's constraint checks.
+     if (type == nullptr && dn2cpp_il_fallback != nullptr)
+         type = dn2cpp_il_fallback->type(def, args, argc, false);
+-    return dn2cpp_check_loaded_type(type, owningAssembly);
++    return dn2cpp_validate_type_load(type);
+ }
+ 
+ // Registry keys and CLR name delimiters are byte-addressed UTF-8.
+@@ -5464,6 +5617,12 @@ Dn2CppMethodRef* dn2cpp_type_get_method_full(Dn2CppType* t, Dn2CppString* name,
          for (auto rows = reflection.methods.scan(reflection.methodCount); rows; ++rows)
          {
              const auto mi = *rows;
@@ -2484,7 +2682,7 @@ index 163165a..6134ea9 100644
              const auto row = mi.operator->();
              if (!dn2cpp_member_matches(row->attrs, bindingFlags, inherited))
                  continue;
-@@ -6224,9 +6358,10 @@ static void dn2cpp_invoke_write_back(Dn2CppObject* const* pass, Dn2CppObject** a
+@@ -6224,9 +6383,10 @@ static void dn2cpp_invoke_write_back(Dn2CppObject* const* pass, Dn2CppObject** a
          if (cell == nullptr)
              continue;
          const auto* header = reinterpret_cast<const Dn2CppInvokeCell*>(cell);
@@ -2497,7 +2695,7 @@ index 163165a..6134ea9 100644
      }
  }
  
-@@ -7262,7 +7397,10 @@ static Dn2CppMetadataHandle<Dn2CppMethodInfo> dn2cpp_delegate_invoke_row(const D
+@@ -7262,7 +7422,10 @@ static Dn2CppMetadataHandle<Dn2CppMethodInfo> dn2cpp_delegate_invoke_row(const D
      for (int32_t i = 0; i < reflection.methodCount; i++)
      {
          const auto mi = reflection.methods[i];
@@ -2509,7 +2707,7 @@ index 163165a..6134ea9 100644
              return mi;
      }
      return nullptr;
-@@ -7539,12 +7677,30 @@ Dn2CppObject* dn2cpp_delegate_create(Dn2CppType* dt, Dn2CppObject* target,
+@@ -7539,12 +7702,30 @@ Dn2CppObject* dn2cpp_delegate_create(Dn2CppType* dt, Dn2CppObject* target,
          dn2cpp_throw_platform_not_supported(
              "CreateDelegate: the delegate type carries no reflected Invoke row in this image");
      void* tramp = nullptr;
@@ -2544,7 +2742,7 @@ index 163165a..6134ea9 100644
      if (tramp == nullptr)
          dn2cpp_throw_platform_not_supported(
              "CreateDelegate: the delegate type is not in this image's reflection-bind registry "
-@@ -10464,6 +10620,23 @@ static bool dn2cpp_member_name_matches(const char* candidate, Dn2CppString* name
+@@ -10464,6 +10645,23 @@ static bool dn2cpp_member_name_matches(const char* candidate, Dn2CppString* name
  {
      if (name == nullptr)
          return true;
@@ -2568,7 +2766,62 @@ index 163165a..6134ea9 100644
      char16_t local[128];
      std::vector<char16_t> spill;
      int32_t bytes = static_cast<int32_t>(std::strlen(candidate));
-@@ -12079,15 +12252,14 @@ Dn2CppObject* dn2cpp_attrdata_constructor_arguments(Dn2CppObject* value)
+@@ -11823,11 +12021,13 @@ Dn2CppString* dn2cpp_type_assembly_qualified_name(Dn2CppType* t)
+     return dn2cpp_string_concat3(full, comma, asmName);
+ }
+ 
+-// Assembly.GetType(name[, throwOnError[, ignoreCase]]): the type-name registry
+-// restricted to the receiver assembly's own rows. An assembly suffix starts at
+-// a comma outside generic arguments and array ranks; ignoreCase folds ASCII case
+-// (CLR identifiers). Includes the dynamic side-chain like the global lookup —
+-// name-lookup surfaces see runtime-registered patch types.
++// Assembly.GetType(name[, throwOnError[, ignoreCase]]): resolves a type in the
++// receiver assembly, following type forwarders out of facade assemblies
++// (mscorlib, netstandard, System.Runtime, UnityEngine, ...). Top-level assembly
++// qualifiers are rejected (matching .NET), while generic type arguments inside
++// brackets may qualify their own assemblies; unqualified definitions and
++// arguments stay scoped to the receiver assembly. ignoreCase folds ASCII case
++// (CLR identifiers) and includes the dynamic side-chain for patch types.
+ Dn2CppType* dn2cpp_assembly_get_type(const char* asmName, Dn2CppString* name,
+     int32_t throwOnError, int32_t ignoreCase)
+ {
+@@ -11837,29 +12037,15 @@ Dn2CppType* dn2cpp_assembly_get_type(const char* asmName, Dn2CppString* name,
+     const auto key = buffer.encode(name);
+     if (key.data() != nullptr)
+     {
+-        size_t len = dn2cpp_name_top_comma(key.data(), key.size());
+-        auto matches = [key, len, ignoreCase](const char* cand) {
+-            return dn2cpp_type_name_eq(cand, key.data(), len, ignoreCase != 0);
+-        };
+-        auto owned = [asmName](const Dn2CppTypeInfo* ti) {
+-            return std::strcmp(dn2cpp_ti_assembly_name(ti), asmName) == 0;
+-        };
+-        for (int32_t k = 0; k < dn2cpp_type_registry_info.count; k++)
++        if (dn2cpp_name_top_comma(key.data(), key.size()) < key.size())
+         {
+-            const auto& row = dn2cpp_type_registry[k];
+-            if (owned(row.type) && matches(row.plain_name()))
+-                return dn2cpp_get_type_from_handle(dn2cpp_validate_type_load(row.type));
++            if (throwOnError)
++                dn2cpp_throw_argument_msg("Type names passed to Assembly.GetType() must not specify an assembly.");
++            return nullptr;
+         }
+-        for (const Dn2CppDynTypeReg* e = dn2cpp_type_registry_dynamic_head(); e != nullptr; e = e->next)
+-            if (owned(e->type) && matches(e->name))
+-                return dn2cpp_get_type_from_handle(dn2cpp_validate_type_load(e->type));
+-        // A closed generic spelled the way FullName spells it matches no registry
+-        // name; unqualified definitions and arguments stay in the receiver assembly.
+-        // An argument's explicit assembly qualification overrides that scope.
+         if (const Dn2CppTypeInfo* ti = dn2cpp_resolve_type_name(
+-                key.data(), key.size(), 0, ignoreCase, asmName, asmName, asmName, asmName))
+-            if (owned(ti))
+-                return dn2cpp_get_type_from_handle(ti);
++                key.data(), key.size(), 0, ignoreCase, asmName, asmName, asmName, false))
++            return dn2cpp_get_type_from_handle(ti);
+     }
+     if (throwOnError)
+         dn2cpp_throw_type_load();
+@@ -12079,15 +12265,14 @@ Dn2CppObject* dn2cpp_attrdata_constructor_arguments(Dn2CppObject* value)
      if (row.constructorArguments == nullptr)
          dn2cpp_throw_platform_not_supported("CustomAttributeData.ConstructorArguments: argument type metadata is unavailable");
      auto* arguments = row.constructorArguments();
@@ -2588,7 +2841,7 @@ index 163165a..6134ea9 100644
      return static_cast<const Dn2CppCachedAttributeArguments*>(source.native())->arguments;
  }
  
-@@ -13504,8 +13676,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
+@@ -13504,8 +13689,8 @@ void dn2cpp_array_store_ref(const Dn2CppTypeInfo* elem, void* slot, Dn2CppObject
          if (kind != 0)
              value = reinterpret_cast<Dn2CppObject*>(const_cast<Dn2CppNumberFormatInfo*>(dn2cpp_nfi_unwrap(value)));
      }
@@ -2598,7 +2851,7 @@ index 163165a..6134ea9 100644
  }
  
  void dn2cpp_span_memmove_refs(void* destination, const void* source, size_t bytes)
-@@ -13836,7 +14008,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13836,7 +14021,8 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
  {
      // ConstrainedCopy checks this ahead of CopySlow, so its refusal replaces every other
      // one, the incompatible pair's included.
@@ -2608,7 +2861,7 @@ index 163165a..6134ea9 100644
          if (reliable)
              dn2cpp_throw_constrained_copy_mismatch();
          dn2cpp_throw_array_copy_mismatch();
-@@ -13965,6 +14138,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13965,6 +14151,7 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              }
              if (v == nullptr || v->type != de)
                  dn2cpp_throw_array_copy_elem_cast();
@@ -2616,7 +2869,7 @@ index 163165a..6134ea9 100644
              if (c >= 0)
              {
                  int32_t sc;
-@@ -13977,7 +14151,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
+@@ -13977,7 +14164,6 @@ void dn2cpp_array_copy_checked(Dn2CppObject* src, int32_t srcIdx,
              {
                  dn2cpp_memmove_release(slot, v + 1, d.stride);
              }

@@ -641,6 +641,26 @@ int main(int argc, char** argv) {
         std::printf("Unity String.GetHashCode() parity checks OK\n");
     }
 
+    // 8e. Assembly.GetType / Assembly.CreateInstance / Activator.CreateInstance(asm, type)
+    // through facade type forwarders (mscorlib -> System.Private.CoreLib) and strict scoping.
+    {
+        const MethodInfo* fwd_probe =
+            il2cpp::il2cpp_class_get_method_from_name(game_cls, "AssemblyGetTypeForwardersProbe", 0);
+        CHECK(fwd_probe != nullptr, "found AssemblyGetTypeForwardersProbe");
+        exc = nullptr;
+        Il2CppObject* fwd_box = il2cpp::il2cpp_runtime_invoke(fwd_probe, nullptr, nullptr, &exc);
+        if (exc != nullptr) {
+            char fwd_buf[512] = {0};
+            il2cpp::il2cpp_format_exception(exc, fwd_buf, sizeof(fwd_buf));
+            std::fprintf(stderr, "AssemblyGetTypeForwardersProbe threw: %s\n", fwd_buf);
+        }
+        CHECK(exc == nullptr && fwd_box != nullptr, "AssemblyGetTypeForwardersProbe threw no exception");
+        int32_t fwd_rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(fwd_box));
+        if (fwd_rc != 0) std::fprintf(stderr, "AssemblyGetTypeForwardersProbe failed at check code %d\n", fwd_rc);
+        CHECK(fwd_rc == 0, "AssemblyGetTypeForwardersProbe returned 0");
+        std::printf("Assembly.GetType forwarder & scoping checks OK\n");
+    }
+
     // 9. Static fields and [ThreadStatic] fields via il2cpp_field_static_get_value.
     FieldInfo* seed_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticSeed");
     FieldInfo* tag_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticTag");
