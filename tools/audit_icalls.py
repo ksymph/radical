@@ -5,8 +5,8 @@ sources (or a plain icall list) against Radical's registered icalls for BOTH
 PC and PS Vita (-D__vita__), catching missing bindings and #ifndef __vita__
 parity regressions ahead of time before playtesting.
 
-    python -I tools/audit_icalls.py --cpp-dir <port>/work/recovered-build/<arch>-dn2cpp/cpp
-    python -I tools/audit_icalls.py --cpp-dir <cpp-dir> --no-physics3d --no-navmesh
+    python -I tools/audit_icalls.py --cpp-dir "<port>/work/recovered/x64-release-dn2cpp/il2cpp/cpp" --no-physics3d --no-navmesh
+    python -I tools/audit_icalls.py --cpp-dir <cpp-dir> --physics3d --no-navmesh
     python -I tools/audit_icalls.py --cpp-dir <cpp-dir> --allowlist allow.txt --strict --json report.json
     python -I tools/audit_icalls.py --icall-list icalls.txt --no-fail-on-vita-parity
 
@@ -1229,13 +1229,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--physics3d",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Include RADICAL_PHYSICS3D bindings (default: ON; pass --no-physics3d for 2D ports).",
+        help="Model RADICAL_PHYSICS3D on both targets (audit defaults to ON, CMake defaults to OFF).",
     )
     ap.add_argument(
         "--navmesh",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Include RADICAL_NAVMESH bindings (default: ON; pass --no-navmesh for 2D ports).",
+        help="Model RADICAL_NAVMESH (audit defaults to ON, CMake defaults to OFF). "
+             "PC retains basic navigation bindings when OFF, Vita omits them.",
     )
     ap.add_argument(
         "--allowlist",

@@ -21,6 +21,25 @@ import gate
 
 
 class InputKeyTest(unittest.TestCase):
+    def test_generator_change_invalidates_only_builds_with_retained_schemas(self):
+        runtimes = {"retained": {"schemas": "work/schemas"}, "shared": {}}
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            gate.git(repo, "init")
+            generator = repo / "tools/typetrees/gen_schema.py"
+            generator.parent.mkdir(parents=True)
+
+            def keys(source):
+                generator.write_bytes(source)
+                gate.git(repo, "add", "-A")
+                tree = gate.git(repo, "write-tree")
+                return {g: gate.subtree_key(repo, tree, gate.game_assembly_inputs(runtimes[g]))
+                        for g in runtimes}
+
+            before, after = keys(b"original"), keys(b"changed")
+            self.assertNotEqual(before["retained"], after["retained"])
+            self.assertEqual(before["shared"], after["shared"])
+
     def test_tool_and_gameassembly_dependencies(self):
         # Use real Git trees so the test covers nested inputs, absent files and directory object IDs.
         shaders = runpy.run_path(str(gate.REPO / "tools/recovered/precompile_shaders.py"))["SHADER_SOURCE_FILES"]
@@ -63,7 +82,9 @@ class BuilderTest(unittest.TestCase):
         # A real Ninja build with no compiler. Its output records the configured build type.
         (repo / "CMakeLists.txt").write_text(
             'cmake_minimum_required(VERSION 3.20)\nproject(fixture NONE)\nadd_custom_target(radical)\n'
-            'file(WRITE "${CMAKE_BINARY_DIR}/' + gate.EXE + '" "${CMAKE_BUILD_TYPE}")\n')
+            'if(RADICAL_PHYSICS3D)\nset(suffix "-3d")\nendif()\n'
+            'if(RADICAL_NAVMESH)\nstring(APPEND suffix "-nav")\nendif()\n'
+            'file(WRITE "${CMAKE_BINARY_DIR}/' + gate.EXE + '" "${CMAKE_BUILD_TYPE}${suffix}")\n')
         (repo / "tools/tests/test_host.py").write_text(
             'import unittest\nfrom pathlib import Path\nclass Test(unittest.TestCase):\n'
             f'    def test_clean(self): self.assertFalse(Path("build/{gate.EXE}").exists())\n')
@@ -97,10 +118,30 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(b.exe(self.commit).read_text(), "MinSizeRel")
 
     @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "needs CMake and Ninja")
+    def test_physics3d_separates_build_executable_and_run_keys(self):
+        b = self.b
+        plain = b.exe(self.commit)
+        physics = b.exe(self.commit, ("physics3d",))
+        both = b.exe(self.commit, ("physics3d", "navmesh"))
+        self.assertEqual(both.read_text(), "Debug-3d-nav")
+        self.assertEqual(physics.read_text(), "Debug-3d")
+        self.assertEqual(plain.read_text(), "Debug")
+        self.assertEqual((b.src / "build" / gate.EXE).read_text(), "Debug")
+        self.assertEqual(b.exe(self.commit), plain)
+        self.assertEqual(b.exe(self.commit, ("physics3d",)), physics)
+
+        def run_key(exe):
+            return gate.base_key(gate.base_key_fields(b.exe_keys[str(exe)], {"key": "ga"}, "game", "schemas",
+                                                      "pc", "g", {}, {"frames": 1}, b.src))
+        self.assertEqual(len({run_key(plain), run_key(physics), run_key(both)}), 3)
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "needs CMake and Ninja")
     def test_mismatched_build_is_never_published(self):
-        with patch.object(gate, "configured_build_type", return_value="Release"):
-            with self.assertRaisesRegex(SystemExit, "refusing to cache"):
-                self.b.exe(self.commit)
+        for build_type, physics in (("Release", "OFF"), ("Debug", "ON")):
+            actual = {"CMAKE_BUILD_TYPE": build_type, "RADICAL_PHYSICS3D": physics, "RADICAL_NAVMESH": "OFF"}
+            with patch.object(gate, "configured_build", return_value=actual):
+                with self.assertRaisesRegex(SystemExit, "refusing to cache"):
+                    self.b.exe(self.commit)
         self.assertFalse(list((self.b.cache / "radical").glob(f"*/{gate.EXE}")))
 
     def test_cached_tool_suite_cannot_pick_up_a_previous_host(self):
@@ -169,6 +210,43 @@ class QueueTest(unittest.TestCase):
                 self.execute(self.job())
             self.assertIsNone(self.cache.lookup("test", "abc"))
 
+    def test_port_checker_must_pass_before_caching(self):
+        job = self.job()
+        job["ga"] = {"kept": self.root}
+        job["route"]["check"] = "check.py"
+        job["out"].mkdir()
+        checker = self.root / "check.py"
+        checker.write_text('import sys\nfrom pathlib import Path\n'
+                           'assert sys.argv[1:] == ["--check", str(Path.cwd() / "work")]\n'
+                           'assert Path("work/combat").is_file()\n')
+        with patch.object(gate, "run_route", side_effect=self.fresh):
+            self.assertNotEqual(self.execute(job)["rc"], 0)
+            self.assertIsNone(self.cache.lookup("test", "abc"))
+            (job["out"] / "work").mkdir()
+            (job["out"] / "work/combat").touch()
+            self.assertEqual(self.execute(job)["rc"], 0)
+            self.assertIsNotNone(self.cache.lookup("test", "abc"))
+
+    def test_offline_package_and_bounded_silent_replay(self):
+        route = {"frames": 42, "input": "scripts/input.txt", "calls": "scripts/calls.txt"}
+        calls = self.root / route["calls"]
+        calls.parent.mkdir(parents=True)
+        calls.touch()
+        package = self.root / "package"
+        job = dict(self.job(), route=route, exe="radical.exe", install=self.root / "game",
+                   ga={"dir": package}, port=self.root, route_root=self.root, schemas=self.root / "schemas",
+                   env={}, env_prefixes=("RADICAL_", "GAME_"), traces=[])
+        with patch.dict(gate.os.environ, RADICAL_AUDIO="device", RADICAL_WINDOW="normal"), \
+                patch.object(gate.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            gate.run_route(job)
+        cmd, env = run.call_args.args[0], run.call_args.kwargs["env"]
+        self.assertEqual(cmd[cmd.index("--game-assembly") + 1], str(package / "GameAssembly.dll"))
+        self.assertNotIn("--il2cpp-data", cmd)
+        self.assertEqual(cmd[cmd.index("--frames") + 1], "42")
+        self.assertEqual((env["RADICAL_WINDOW"], env["RADICAL_AUDIO"]), ("hidden", "null"))
+        self.assertEqual(env["RADICAL_TEST_CALLS"], str(calls))
+        self.assertEqual(env["RADICAL_INPUT_SCRIPT"], str(self.root / route["input"]))
+
     def test_concurrent_miss_runs_once_and_restores_the_waiter(self):
         first, second = self.job(), self.job()
         second["out"] = self.root / "waiter"
@@ -197,6 +275,37 @@ class QueueTest(unittest.TestCase):
 
 
 class BatchTest(unittest.TestCase):
+    def test_schemas_and_route_checks_must_be_kept_by_the_build(self):
+        for runtime in ({"kind": "prebuilt", "schemas": "schemas", "keep": ["schemas"]},
+                        {"kind": "dn2cpp", "keep": ["work"]}):
+            entry = {"runtime": runtime, "routes": {"replay": {"check": "tools/check.py"}}}
+            with self.assertRaisesRegex(SystemExit, "runtime.keep"):
+                gate.validate_registry({"local": entry})
+
+    def test_optional_install_is_opt_in_for_batches_and_explicit_for_list(self):
+        reg = {"demo": {"game_install": {"env": "DEMO_GAME"}, "features": ["physics3d", "navmesh"]}}
+        with patch.dict(gate.os.environ, DEMO_GAME=""):
+            self.assertNotIn("demo", gate.validate_registry(reg.copy()))
+            entry = gate.validate_registry(reg.copy(), include_unconfigured=True)["demo"]
+            self.assertTrue(gate.install_env_missing(entry))
+            self.assertEqual(entry["features"], ("physics3d", "navmesh"))
+        with patch.dict(gate.os.environ, DEMO_GAME="game dir"):
+            entry = gate.validate_registry(reg)["demo"]
+            self.assertEqual(gate.game_install(entry, None), Path("game dir").resolve())
+
+    def test_empty_batch_fails(self):
+        with self.assertRaisesRegex(ValueError, "no full routes"):
+            batch.run_batch(None, [], {}, {})
+
+    def test_engine_features_are_canonical_and_limited_to_known_switches(self):
+        cfg = {"gate": {"games": {"local": {"features": ["navmesh", "physics3d", "navmesh"]}}}}
+        reg = gate.validate_registry({**cfg["gate"]["games"], "demo": {}})
+        self.assertEqual(reg["local"]["features"], ("physics3d", "navmesh"))
+        self.assertEqual(reg["demo"]["features"], ())
+        cfg["gate"]["games"]["local"]["features"] = ["unknown"]
+        with self.assertRaisesRegex(SystemExit, "features"):
+            gate.validate_registry(cfg["gate"]["games"])
+
     def test_changed_routes_bisect_separately_and_only_after_confirmation(self):
         changed = {("a", "level"): 2, ("b", "level"): 6}
         calls = []
@@ -223,24 +332,25 @@ class BatchTest(unittest.TestCase):
                 batch.differences({"rows": rows, "meta": {}}, {("g", "r")})
         with self.assertRaises(ValueError):
             batch.differences({"rows": [row], "meta": {"mismatches": ["bad"]}}, {("g", "r")})
-        with self.assertRaisesRegex(ValueError, "failed checks: vita t2d"):
+        with self.assertRaisesRegex(ValueError, "failed checks: vita demo"):
             batch.differences({"rows": [row], "meta": {"checks": [
-                {"check": "vita", "game": "t2d", "status": "FAIL"},
+                {"check": "vita", "game": "demo", "status": "FAIL"},
                 {"check": "tool tests", "game": "", "status": "PASS"}]}}, {("g", "r")})
         self.assertEqual(batch.differences({"rows": [row], "meta": {"checks": [
-            {"check": "vita", "game": "t2d", "status": "PASS"}]}}, {("g", "r")}), set())
+            {"check": "vita", "game": "demo", "status": "PASS"}]}}, {("g", "r")}), set())
 
     def test_only_confirmed_observed_sha_can_be_accepted(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(gate, "main_checkout", return_value=Path(tmp)), \
                 patch.object(gate, "git", return_value="newer"):
             path = Path(tmp) / "work/gate-batch/state.json"
             path.parent.mkdir(parents=True)
-            batch.save(path, {"verified": "old", "blocked": "changed", "edges": {"a/r": "changed"}})
+            batch.save(path, {"verified": "old", "blocked": "changed", "edges": {"a/r": "changed"},
+                              "ports": {"a": "pinned"}})
             with gate.FileLock(path.parent / "batch.lock", "integration batch"):
                 self.assertEqual(batch.main(["--status"]), 1)
                 self.assertEqual(batch.main([]), 2)
             self.assertEqual(batch.main(["--accept", "changed"]), 0)
-            self.assertEqual(json.loads(path.read_text())["verified"], "changed")
+            self.assertEqual(json.loads(path.read_text()), {"verified": "changed", "ports": {"a": "pinned"}})
 
     def test_checkpoint_stays_blocked_until_review_or_fix(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(gate, "main_checkout", return_value=Path(tmp)), \
@@ -269,7 +379,7 @@ class BatchTest(unittest.TestCase):
     def test_private_game_fallback_keeps_the_complete_fast_route(self):
         routes = {"long": {"frames": 20, "tier": "fast"}, "short": {"frames": 5, "tier": "fast"},
                   "other": {"frames": 1, "tier": "full"}}
-        reg = gate.load_registry({"gate": {"games": {"private": {"routes": routes}}}})
+        reg = gate.validate_registry({"private": {"routes": routes}})
         self.assertEqual([n for n, r in reg["private"]["routes"].items() if "smoke" in r["tier"]], ["short"])
         self.assertEqual(routes["short"]["tier"], "fast")
 
@@ -289,7 +399,7 @@ class BatchPortRefTest(unittest.TestCase):
             subprocess.run(["git", *args], cwd=self.port, check=True, capture_output=True)
         self.old = gate.git(self.port, "rev-parse", "legacy^{commit}")
         self.head = gate.git(self.port, "rev-parse", "HEAD")
-        self.registry = {"g": {"port_ref": "HEAD"}, "other": {}}
+        cfg = {"gate": {"games": {g: {"routes": {}, "port_path": str(self.port)} for g in ("g", "other")}}}
         self.path = self.root / "work/gate-batch/state.json"
         self.path.parent.mkdir(parents=True)
         self.initial = {"verified": "base", "blocked": "tip", "error": "bad game pack"}
@@ -302,9 +412,7 @@ class BatchPortRefTest(unittest.TestCase):
             return "tip\nbase" if args[0] == "rev-list" else "tip"
 
         for mocked in (patch.object(gate, "main_checkout", return_value=self.root),
-                       patch.object(gate.local_config, "load", return_value={}),
-                       patch.object(gate, "load_registry", return_value=self.registry),
-                       patch.object(gate, "port_checkout", return_value=self.port),
+                       patch.object(gate.local_config, "load", return_value=cfg),
                        patch.object(gate, "git", side_effect=git)):
             mocked.start()
             self.addCleanup(mocked.stop)
@@ -330,6 +438,14 @@ class BatchPortRefTest(unittest.TestCase):
                 self.assertEqual(result["ports"], ports)
                 self.assertEqual(result["verified"], "base" if edges else "tip")
                 self.assertEqual(gate.git(self.port, "rev-parse", "HEAD"), self.head)
+
+    def test_missing_port_stays_blocked_on_retry(self):
+        batch.save(self.path, {**self.initial, "ports": {"missing": "old"}})
+        for _ in range(2):
+            self.assertEqual(batch.main(["--retry"]), 1)
+            self.assertIn("missing", self.result()["error"])
+            self.assertEqual(self.result()["ports"], {"missing": "old"})
+        self.run.assert_not_called()
 
     def test_repeatable_overrides_use_last_ref_for_each_game(self):
         self.assertEqual(batch.main(["--retry", "--port-ref", "g=HEAD", "--port-ref", "g=legacy",
