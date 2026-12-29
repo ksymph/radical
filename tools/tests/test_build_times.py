@@ -14,6 +14,42 @@ SCRIPT = Path(__file__).resolve().parents[1] / "build_times.cmake"
 
 @unittest.skipUnless(all(shutil.which(tool) for tool in ("cmake", "ninja", "ccache")), "needs CMake, Ninja and ccache")
 class BuildTimesTest(unittest.TestCase):
+    def test_log_ranges(self):
+        with tempfile.TemporaryDirectory(prefix="radical-times-") as tmp:
+            root = Path(tmp)
+            times = root / "times.tsv"
+            log = root / ".ninja_log"
+            stats = root / "ccache-stats.log"
+            stats.write_text("cache_miss\n")
+            log.write_text("0\t29000\t1\tbuild.ninja\tdeadbeef\n")
+
+            def report(target):
+                subprocess.run(["cmake", f"-DTIMES={times}", f"-DBUILD_DIR={root}", "-DCCACHE=ON",
+                                f"-DTARGET={target}", "-P", SCRIPT], check=True, timeout=30)
+
+            start = time.monotonic()
+            report("start")
+            marker = "0\t10\t0\tCMakeFiles/radical_build_start\t123\n"
+            with log.open("a") as f:
+                f.write(marker)
+            report("all")  # stamp only, after an earlier explicit radical build
+            self.assertFalse(times.exists())
+            with log.open("a") as f:
+                f.write("10\t20\t1\ta.o\tabc\n")
+            report("radical")
+            with times.open() as f:
+                row = next(csv.DictReader(f, delimiter="\t"))
+            self.assertLessEqual(float(row["seconds"]), time.monotonic() - start + 1)
+            stats.write_text("")  # shortened during this invocation
+            report("radical")
+            with log.open("a") as f:
+                f.write(marker)  # a second invocation failed to write its state
+            stats.write_text("cache_miss\n")
+            report("radical")
+            log.write_text("")  # no marker
+            report("radical")
+            self.assertEqual(len(times.read_text().splitlines()), 2)
+
     def test_invocation_boundaries(self):
         with tempfile.TemporaryDirectory(prefix="radical-times-") as tmp:
             root = Path(tmp)
@@ -24,6 +60,7 @@ class BuildTimesTest(unittest.TestCase):
             (root / "helper").mkdir()
             (root / "helper/other.c").write_text("int main(void) { return 1; }\n")
             (root / "helper/CMakeLists.txt").write_text("add_executable(other other.c)\n")
+            (root / "excluded.c").write_text("#error excluded from all\n")
             project = root / "CMakeLists.txt"
             project.write_text(f"""\
 cmake_minimum_required(VERSION 3.20)
@@ -32,6 +69,7 @@ set(RADICAL_BUILD_TIMES_FILE "${{CMAKE_BINARY_DIR}}/times.tsv")
 set(RADICAL_CCACHE_USED ON)
 set(CMAKE_C_COMPILER_LAUNCHER ccache "cache_dir=${{CMAKE_BINARY_DIR}}/cache" "stats_log=${{CMAKE_BINARY_DIR}}/ccache-stats.log")
 add_executable(radical main.c)
+add_executable(excluded EXCLUDE_FROM_ALL excluded.c)
 add_subdirectory(helper)
 include("{SCRIPT.as_posix()}")
 """)
@@ -56,16 +94,14 @@ include("{SCRIPT.as_posix()}")
             self.assertEqual(counts(), [("radical", "1", "0", "1"), ("radical", "1", "1", "0"),
                                         ("all", "1", "0", "1")])
 
-            # Only main.c changes. Both reports must cover that one compile and include the regeneration.
+            # Regenerate before compiling. Both reports must cover just the one changed source.
             run("ninja", "-C", build, "-t", "recompact")
             (build / "ccache-stats.log").unlink()
-            with project.open("a") as f:
-                f.write('execute_process(COMMAND "${CMAKE_COMMAND}" -E sleep 1)\n')
+            project.touch()
             main.touch()
             run("cmake", "--build", build)
             self.assertEqual(counts()[3:], [("radical", "1", "1", "0"), ("all", "1", "1", "0")])
-            for row in rows()[3:]:
-                self.assertGreaterEqual(float(row["seconds"]), 1)
+            self.assertIn("\tbuild.ninja\t", (build / ".ninja_log").read_text())
 
             # Replacing Ninja's log must not replay earlier cache results or the regeneration time.
             (build / ".ninja_log").unlink()
