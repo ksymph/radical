@@ -193,6 +193,122 @@ int main(int argc, char** argv) {
         std::printf("RequireComponent attributes OK\n");
     }
 
+    // 4c. il2cpp_class_from_name() top-level-only semantics: nested classes (global namespace,
+    //     named namespace, and nested-in-generic with declaring_type == nullptr) and closed generic
+    //     instantiations must never shadow top-level classes or match (ns, name), while
+    //     il2cpp_image_get_class() iteration still exposes all nested & generic classes.
+    {
+        const Il2CppImage* game_img = il2cpp::il2cpp_class_get_image(game_cls);
+        CHECK(game_img != nullptr, "GameBehaviour has an image");
+
+        // Invoke TouchClassFromNameTargets() to confirm all fixtures are live and callable.
+        const MethodInfo* touch_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "TouchClassFromNameTargets", 0);
+        CHECK(touch_m != nullptr, "found GameBehaviour.TouchClassFromNameTargets");
+        Il2CppException* touch_exc = nullptr;
+        Il2CppObject* touch_box = il2cpp::il2cpp_runtime_invoke(touch_m, nullptr, nullptr, &touch_exc);
+        CHECK(touch_exc == nullptr && touch_box != nullptr, "TouchClassFromNameTargets succeeded");
+        // 111 + 222 + 333 + 777 + 888 + 444 + 555 + 666 + 1 + 10 + 2 = 4009
+        CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(touch_box)) == 4009,
+              "TouchClassFromNameTargets == 4009");
+
+        // Global namespace: AAAOuter/ShadowTarget must NOT shadow top-level ShadowTarget.
+        Il2CppClass* aaa_outer = il2cpp::il2cpp_class_from_name(game_img, "", "AAAOuter");
+        Il2CppClass* top_shadow = il2cpp::il2cpp_class_from_name(game_img, "", "ShadowTarget");
+        CHECK(aaa_outer != nullptr && top_shadow != nullptr, "found global AAAOuter and ShadowTarget");
+        CHECK(il2cpp::il2cpp_class_get_declaring_type(top_shadow) == nullptr,
+              "il2cpp_class_from_name(\"\", \"ShadowTarget\") returned top-level class (declaring_type == nullptr)");
+        const MethodInfo* top_marker = il2cpp::il2cpp_class_get_method_from_name(top_shadow, "TopLevelMarker", 0);
+        CHECK(top_marker != nullptr, "top-level ShadowTarget has TopLevelMarker");
+        CHECK(il2cpp::il2cpp_class_get_method_from_name(top_shadow, "NestedMarker", 0) == nullptr,
+              "top-level ShadowTarget is not AAAOuter/ShadowTarget");
+        Il2CppObject* tm_box = il2cpp::il2cpp_runtime_invoke(top_marker, nullptr, nullptr, &touch_exc);
+        CHECK(touch_exc == nullptr && tm_box != nullptr &&
+                  *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(tm_box)) == 333,
+              "ShadowTarget.TopLevelMarker() == 333");
+
+        // Global nested-only class must not match il2cpp_class_from_name, but MUST remain discoverable
+        // via il2cpp_image_get_class() iteration alongside AAAOuter/ShadowTarget.
+        CHECK(il2cpp::il2cpp_class_from_name(game_img, "", "OnlyNestedClass") == nullptr,
+              "il2cpp_class_from_name(\"\", \"OnlyNestedClass\") == nullptr");
+
+        // Global nested inside generic outer (declaring_type == nullptr, il_flags NestedPublic) must
+        // NOT shadow top-level GenericNestedTarget.
+        Il2CppClass* gen_top = il2cpp::il2cpp_class_from_name(game_img, "", "GenericNestedTarget");
+        CHECK(gen_top != nullptr && il2cpp::il2cpp_class_get_declaring_type(gen_top) == nullptr,
+              "il2cpp_class_from_name(\"\", \"GenericNestedTarget\") returned top-level class");
+        const MethodInfo* gen_top_m = il2cpp::il2cpp_class_get_method_from_name(gen_top, "TopLevelMarker", 0);
+        CHECK(gen_top_m != nullptr, "top-level GenericNestedTarget has TopLevelMarker");
+        Il2CppObject* gm_box = il2cpp::il2cpp_runtime_invoke(gen_top_m, nullptr, nullptr, &touch_exc);
+        CHECK(touch_exc == nullptr && gm_box != nullptr &&
+                  *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(gm_box)) == 888,
+              "GenericNestedTarget.TopLevelMarker() == 888");
+
+        // Named namespace: RadicalBridgeTest.AAANsOuter/NsShadowTarget must NOT shadow NsShadowTarget.
+        Il2CppClass* ns_outer = il2cpp::il2cpp_class_from_name(game_img, "RadicalBridgeTest", "AAANsOuter");
+        Il2CppClass* ns_top = il2cpp::il2cpp_class_from_name(game_img, "RadicalBridgeTest", "NsShadowTarget");
+        CHECK(ns_outer != nullptr && ns_top != nullptr, "found RadicalBridgeTest.AAANsOuter and NsShadowTarget");
+        CHECK(il2cpp::il2cpp_class_get_declaring_type(ns_top) == nullptr,
+              "il2cpp_class_from_name(\"RadicalBridgeTest\", \"NsShadowTarget\") returned top-level class");
+        const MethodInfo* ns_top_m = il2cpp::il2cpp_class_get_method_from_name(ns_top, "TopLevelMarker", 0);
+        CHECK(ns_top_m != nullptr &&
+                  il2cpp::il2cpp_class_get_method_from_name(ns_top, "NestedMarker", 0) == nullptr,
+              "top-level NsShadowTarget has TopLevelMarker and not NestedMarker");
+        Il2CppObject* nm_box = il2cpp::il2cpp_runtime_invoke(ns_top_m, nullptr, nullptr, &touch_exc);
+        CHECK(touch_exc == nullptr && nm_box != nullptr &&
+                  *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(nm_box)) == 666,
+              "NsShadowTarget.TopLevelMarker() == 666");
+        CHECK(il2cpp::il2cpp_class_from_name(game_img, "RadicalBridgeTest", "NsOnlyNestedClass") == nullptr,
+              "il2cpp_class_from_name(\"RadicalBridgeTest\", \"NsOnlyNestedClass\") == nullptr");
+
+        // Verify il2cpp_image_get_class() still returns nested classes and closed generics.
+        Il2CppClass* nested_global_shadow = nullptr;
+        Il2CppClass* nested_global_only = nullptr;
+        Il2CppClass* nested_ns_shadow = nullptr;
+        Il2CppClass* nested_ns_only = nullptr;
+        int closed_generic_holder_count = 0;
+        for (size_t i = 0, n = il2cpp::il2cpp_image_get_class_count(game_img); i < n; ++i) {
+            auto* c = const_cast<Il2CppClass*>(il2cpp::il2cpp_image_get_class(game_img, i));
+            if (!c) continue;
+            Il2CppClass* decl = il2cpp::il2cpp_class_get_declaring_type(c);
+            const char* cname = il2cpp::il2cpp_class_get_name(c);
+            if (decl == aaa_outer && std::strcmp(cname, "ShadowTarget") == 0) nested_global_shadow = c;
+            if (decl == aaa_outer && std::strcmp(cname, "OnlyNestedClass") == 0) nested_global_only = c;
+            if (decl == ns_outer && std::strcmp(cname, "NsShadowTarget") == 0) nested_ns_shadow = c;
+            if (decl == ns_outer && std::strcmp(cname, "NsOnlyNestedClass") == 0) nested_ns_only = c;
+            if (std::strcmp(il2cpp::il2cpp_class_get_namespace(c), "RadicalBridgeTest") == 0 &&
+                std::strcmp(cname, "GenericHolder`1") == 0 &&
+                il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(c)) == 0x15) {
+                ++closed_generic_holder_count;
+            }
+        }
+        CHECK(nested_global_shadow != nullptr && nested_global_shadow != top_shadow &&
+                  il2cpp::il2cpp_class_get_method_from_name(nested_global_shadow, "NestedMarker", 0) != nullptr,
+              "il2cpp_image_get_class still exposes AAAOuter/ShadowTarget with declaring_type == AAAOuter");
+        CHECK(nested_global_only != nullptr,
+              "il2cpp_image_get_class still exposes AAAOuter/OnlyNestedClass with declaring_type == AAAOuter");
+        CHECK(nested_ns_shadow != nullptr && nested_ns_shadow != ns_top &&
+                  il2cpp::il2cpp_class_get_method_from_name(nested_ns_shadow, "NestedMarker", 0) != nullptr,
+              "il2cpp_image_get_class still exposes AAANsOuter/NsShadowTarget with declaring_type == AAANsOuter");
+        CHECK(nested_ns_only != nullptr,
+              "il2cpp_image_get_class still exposes AAANsOuter/NsOnlyNestedClass with declaring_type == AAANsOuter");
+        CHECK(closed_generic_holder_count >= 2,
+              "il2cpp_image_get_class still exposes closed GenericHolder<int> and GenericHolder<string>");
+
+        // Closed generic instantiations must never be returned by il2cpp_class_from_name().
+        Il2CppClass* gh_cls = il2cpp::il2cpp_class_from_name(game_img, "RadicalBridgeTest", "GenericHolder`1");
+        CHECK(gh_cls == nullptr || il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(gh_cls)) != 0x15,
+              "il2cpp_class_from_name never returns a closed GenericHolder<T> instantiation (0x15)");
+        Il2CppClass* list_lookup = find_class_any("System.Collections.Generic", "List`1");
+        CHECK(list_lookup == nullptr || il2cpp::il2cpp_type_get_type(il2cpp::il2cpp_class_get_type(list_lookup)) != 0x15,
+              "il2cpp_class_from_name never returns a closed List<T> instantiation (0x15)");
+
+        // Built-in System.* types still resolve cleanly via il2cpp_class_from_name().
+        CHECK(find_class_any("System", "Byte") != nullptr, "il2cpp_class_from_name still finds System.Byte");
+        CHECK(find_class_any("System", "String") != nullptr, "il2cpp_class_from_name still finds System.String");
+        CHECK(find_class_any("System", "Object") != nullptr, "il2cpp_class_from_name still finds System.Object");
+        std::printf("il2cpp_class_from_name top-level isolation checks OK\n");
+    }
+
     // 5. Allocate managed wrapper, set hp via field API, call Awake() and FixedUpdateTick(3).
     Il2CppObject* inst = il2cpp::il2cpp_object_new(game_cls);
     CHECK(inst != nullptr, "il2cpp_object_new(GameBehaviour)");

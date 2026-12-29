@@ -73,8 +73,8 @@ struct Il2CppDomain {
 struct Il2CppImage {
     const RadicalAssemblyDesc* desc = nullptr;
     std::vector<Il2CppClass*> classes;
-    // Lazy open-addressed hash table over `classes`, keyed by (namespace, name), built on first
-    // il2cpp_class_from_name() query. `classes` is populated once in build_tables() during
+    // Lazy open-addressed hash table over top-level `classes`, keyed by (namespace, name), built on
+    // first il2cpp_class_from_name() query. `classes` is populated once in build_tables() during
     // il2cpp_init() and never mutated afterwards.
     mutable std::atomic<bool> class_index_ready{false};
     mutable std::vector<Il2CppClass*> class_index;
@@ -490,8 +490,9 @@ Il2CppClass* class_from_ti(const Dn2CppTypeInfo* ti) {
     for (char& ch : d->full_name) {
         if (ch == '+') ch = '/';
     }
+    const bool is_array = (ti->flags & DN2CPP_TF_ARRAY) != 0;
     size_t slash = d->full_name.rfind('/');
-    if (slash != std::string::npos) {
+    if (!is_array && slash != std::string::npos) {
         k->declaring_type = class_from_full_name(d->full_name.substr(0, slash));
         d->ns.clear();
         d->name = d->full_name.substr(slash + 1);
@@ -790,18 +791,43 @@ size_t hash_ns_name(const char* ns, const char* name) {
     return h;
 }
 
+// Only top-level TypeDefinitions belong in Il2CppImage::class_index (matching Unity's
+// Image::GetTypeFromName / il2cpp_class_from_name). Nested classes (including ones whose
+// enclosing type was pruned or is an open generic, leaving declaring_type == nullptr),
+// closed generic instantiations (IL2CPP_TYPE_GENERICINST), and array/pointer types are
+// excluded so they cannot shadow top-level classes or match (ns, "Name`1").
+// il2cpp_image_get_class_count() / il2cpp_image_get_class() still expose every entry in
+// image->classes so callers walking declaring_type continue to discover nested types.
+bool is_indexable_top_level_class(const Il2CppClass* k) {
+    if (!k || k->declaring_type != nullptr || k->element_class != nullptr) return false;
+    if (k->desc != nullptr) {
+        // ECMA-335 II.23.1.15 TypeAttributes.VisibilityMask (0x07):
+        // 0x00 = NotPublic, 0x01 = Public; 0x02..0x07 = NestedPublic..NestedFamORAssem.
+        if ((k->desc->il_flags & 0x07u) >= 0x02u) return false;
+        if (k->desc->byval_type != nullptr) {
+            const uint8_t te = k->desc->byval_type->type_enum;
+            if (te == 0x15u || te == 0x1du || te == 0x14u || te == 0x0fu) return false;
+        }
+        if (k->desc->full_name != nullptr && std::strchr(k->desc->full_name, '/') != nullptr) return false;
+    }
+    return true;
+}
+
 void ensure_class_index(const Il2CppImage* image) {
     if (image->class_index_ready.load(std::memory_order_acquire)) return;
     std::lock_guard<radical::platform::RecursiveMutex> lk(g_meta_mu);
     if (image->class_index_ready.load(std::memory_order_relaxed)) return;
-    const size_t n = image->classes.size();
+    size_t n = 0;
+    for (Il2CppClass* k : image->classes) {
+        if (is_indexable_top_level_class(k)) ++n;
+    }
     if (n > 0) {
         size_t cap = 8;
         while (cap < n * 2) cap <<= 1;
         image->class_index.assign(cap, nullptr);
         const size_t mask = cap - 1;
         for (Il2CppClass* k : image->classes) {
-            if (!k) continue;
+            if (!is_indexable_top_level_class(k)) continue;
             const char* kns = class_namespace_cstr(k);
             const char* knm = class_name_cstr(k);
             size_t slot = hash_ns_name(kns, knm) & mask;
