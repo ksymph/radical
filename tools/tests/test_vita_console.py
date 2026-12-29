@@ -1513,7 +1513,7 @@ class Staging(Quick):
 
     def setUp(self):
         super().setUp()
-        spec = importlib.util.spec_from_file_location("vita_staging", TOOLS.parent / "recovered/vita_staging.py")
+        spec = importlib.util.spec_from_file_location("vita_staging", TOOLS.parent / "vita/vita_staging.py")
         self.stage = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.stage)
         self.stage.console_device = lambda: device
@@ -1582,6 +1582,38 @@ class Staging(Quick):
         self.assertIn("digest", scope["verify"](folder, "0" * 64))
         copy.write_bytes(b"xyz")
         self.assertIn("sub/file", scope["verify"](folder))
+
+    def test_host_upload_formats(self):
+        import shlex
+        import subprocess
+        import tarfile
+        m = self.stage.manifest(self.files)
+        for compress in (True, False):
+            with self.subTest(compress=compress):
+                archive = self.path.parent / "upload.tar"
+                proc = mock.Mock(stdin=archive.open("wb"))
+                proc.wait.return_value = 0
+                with mock.patch.object(subprocess, "Popen", return_value=proc), \
+                        mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0)) as verify:
+                    self.stage.upload(HOST, self.files, m, "/test/upload", compress=compress)
+                command = shlex.split(verify.call_args.args[0][-1])
+                self.assertEqual(command, ["python3", "-c", self.stage.VERIFY, "/test/upload", m["digest"]])
+                with tarfile.open(archive, "r:gz" if compress else "r:") as tar:
+                    self.assertEqual(tar.getnames(), ["sub/file", self.stage.MANIFEST])
+                    self.assertEqual(tar.extractfile("sub/file").read(), b"abc")
+                    self.assertEqual(json.load(tar.extractfile(self.stage.MANIFEST)), m)
+
+    def test_file_lost_during_upload_cleans_only_temporary_copy(self):
+        import subprocess
+        m = self.stage.manifest(self.files)
+        self.path.unlink()
+        proc = mock.Mock(stdin=io.BytesIO())
+        with mock.patch.object(subprocess, "Popen", return_value=proc), mock.patch.object(self.stage, "ssh") as ssh:
+            with self.assertRaises(FileNotFoundError):
+                self.stage.upload(HOST, self.files, m, "/test/upload")
+        self.assertTrue(proc.stdin.closed)
+        proc.wait.assert_called_once()
+        ssh.assert_called_once_with(HOST, "rm -rf -- /test/upload", check=False)
 
     def test_host_request_and_lock(self):
         import shlex

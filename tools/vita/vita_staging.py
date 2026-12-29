@@ -273,13 +273,18 @@ def upload(host, files, m, tmp, *, compress=True):
     proc = subprocess.Popen(["ssh", host, f"mkdir -p {shlex.quote(tmp)} && tar {extract} - -C {shlex.quote(tmp)}"],
                             stdin=subprocess.PIPE)
     options = dict(mode="w|gz", compresslevel=1) if compress else dict(mode="w|")
-    with proc.stdin, tarfile.open(fileobj=proc.stdin, **options) as tar:
-        for f, name in files:
-            tar.add(str(f), arcname=name, recursive=False)
-        data = json.dumps(m).encode("utf-8")
-        info = tarfile.TarInfo(MANIFEST)
-        info.size = len(data)
-        tar.addfile(info, io.BytesIO(data))
+    try:
+        with proc.stdin, tarfile.open(fileobj=proc.stdin, **options) as tar:
+            for f, name in files:
+                tar.add(str(f), arcname=name, recursive=False)
+            data = json.dumps(m).encode("utf-8")
+            info = tarfile.TarInfo(MANIFEST)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    except (OSError, tarfile.TarError):
+        proc.wait()
+        ssh(host, f"rm -rf -- {shlex.quote(tmp)}", check=False)
+        raise
     if proc.wait() != 0:
         ssh(host, f"rm -rf {shlex.quote(tmp)}", check=False)
         sys.exit(f"ssh {host}: the copy failed (exit {proc.returncode})")

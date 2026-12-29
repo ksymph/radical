@@ -12,10 +12,18 @@ Configure the [build host](local-config.md) and run `python -I port.py vita` to 
 
 ## Stage data and run
 
-Select or convert files in the port. Pass ordered pairs of local `Path` and relative POSIX name to [`vita_staging.py`](../tools/recovered/vita_staging.py) from Radical's `tools/recovered` directory. Request `vita_staging` API version 1 alongside `vita_target` version 10. Keep the order stable because it determines the manifest digest.
+Select or convert files in the port. Pass ordered pairs of local `Path` and relative POSIX name to [`vita_staging.py`](../tools/vita/vita_staging.py) from Radical's `tools/vita` directory. Request `vita_staging` API version 1 alongside `vita_target` version 10. Keep the order stable because it determines the manifest digest.
 
 - **Vita3K** uses `Host(host, port_dir, lock)` with the configured SSH host, the port's absolute directory under `ux0/radical-data` and the staging lock path. Call `host.stage((data, data_dir), (schemas, schema_dir))` with host destinations. It verifies uploads and publishes both versions through one `stage.request`. Use the same request and lock in [`vita_emu.sh`](vita-game.md). A host dry run can read remote version records.
 - **Console** staging requires an explicit configured host. Use `locked_parts` to run each part under that host's lock. Inside the lock call `console_stage(host, parts, owner=...)` with pairs of file lists and `ux0:` destinations. Keep the owner stable so pruning recognizes earlier versions. A local dry run connects to nothing. A dry run with `probe=True` reads FTP records and listings under the lock. Live uploads check space, resume interrupted transfers and verify the full copy before publishing.
+
+All five current ports accept the same console staging command from the port checkout. Start with a local plan once the port's assets and schemas are ready.
+
+```sh
+python -I scripts/vita/stage_data.py --console "<host>" --dry-run
+```
+
+Add `--probe` to check the console under its lock. Remove `--dry-run` and `--probe` to publish. Use `--force` to resend a recorded version and `--keep N` to choose how many versions to retain. Check the port's help for asset options and Vita3K defaults.
 
 See [MRB's stager](https://github.com/xob0t/mrb-radical/blob/main/scripts/vita/stage_data.py) for a complete example. Use the [console runner](vita-console.md) for deployment, save isolation, screen-off runs and results.
 
