@@ -1617,6 +1617,42 @@ def _float_semantics(a):
     return getattr(a, "dn2cpp_float_semantics", None) or "ieee32"
 
 
+def _generate_cpp(p, cmd, env, fw_dir, preserve_entries):
+    """Reuse only the last verified PC translation in this work directory."""
+    import objcache
+
+    out = inside_work(p.il2cpp_out)
+    cpp = out / "cpp"
+    stamp = out / "cpp.sha256"
+    # Source packages have their own exact output records. Development overrides can request
+    # dumps or side effects even when the generated C++ would be identical.
+    reuse = (not p.source_package and p.dn2cpp_source.get("pinned") and
+             not any(k.startswith("DN2CPP_") for k in env))
+
+    def inputs():
+        lists = [*preserve_entries, p.persistent_calls, p.engine_classes]
+        # The command includes all roots, references and options. Auto-ref also sees the CLI's
+        # default assemblies and .NET framework. Hash the freshly built generator itself.
+        return objcache.key("cpp-v1", *cmd, tree_digest(p.linked), tree_digest(p.dn2cpp_cli.parent),
+                            tree_digest(fw_dir, "*.dll"), files_digest(e["path"] for e in lists if e),
+                            *sorted((k, v) for k, v in env.items() if k.startswith("RADICAL_DN2CPP_")))
+
+    key = inputs() if reuse else None
+    if key and stamp.is_file() and cpp.resolve() == cpp and (cpp / "generated.cpp").is_file():
+        # GCC looks here before generated.h. Only pch() can validate and install this build's PCH.
+        (cpp / "generated.h.gch").unlink(missing_ok=True)
+        if stamp.read_bytes() == objcache.key(key, tree_digest(cpp)).encode():
+            log("  dn2cpp: reusing verified generated C++")
+            return
+    stamp.unlink(missing_ok=True)
+    if cpp.exists():
+        shutil.rmtree(cpp)
+    cpp.mkdir()
+    run(cmd, cwd=out, env=env, out=p.arch_dir / "dn2cpp.log")
+    if key and (cpp / "generated.cpp").is_file() and inputs() == key:
+        stamp.write_bytes(objcache.key(key, tree_digest(cpp)).encode())
+
+
 def dn2cpp_transpile(p, a):
     """Transpiles linked assemblies to C++17 via Radical's clean-room MIT dn2cpp backend
     (tools/dn2cpp-radical) into <il2cpp_out>/cpp. Zero Unity il2cpp.exe and zero global-metadata.dat."""
@@ -1631,9 +1667,6 @@ def dn2cpp_transpile(p, a):
         sys.exit(f"il2cpp (dn2cpp): {e}")
     out = inside_work(p.il2cpp_out)
     out.mkdir(parents=True, exist_ok=True)
-    if (out / "cpp").exists():
-        shutil.rmtree(out / "cpp")
-    (out / "cpp").mkdir(parents=True)
     clean_env = {k: v for k, v in os.environ.items()
                  if k.lower() not in ("http_proxy", "https_proxy", "all_proxy")}
     # No MSBuild node or Roslyn compiler server left running after the build, outside the job cap and priority.
@@ -1685,7 +1718,7 @@ def dn2cpp_transpile(p, a):
     p.engine_classes = engine_classes_list(p)
     if p.engine_classes:
         cmd += ["--engine-classes", p.engine_classes["path"]]
-    run(cmd, cwd=out, env=clean_env, out=p.arch_dir / "dn2cpp.log")
+    _generate_cpp(p, cmd, clean_env, fw_dir, preserve_entries)
     for entry in preserve_entries:
         pl_path = Path(entry["path"])
         if not pl_path.is_file() or sha256(pl_path) != entry["sha256"]:

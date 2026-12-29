@@ -12,6 +12,10 @@ When CMake finds `ccache` (checking beside the compiler first, as WinLibs MinGW 
 
 Inspect or clear with `ccache -d <cache> -s` / `ccache -d <cache> -C`.
 
+## Repeating a dn2cpp PC build
+
+The PC builder can reuse the last C++ translation in its own work directory. It still builds the transpiler, checks the linked assemblies and game data, and verifies the generated files by content. Changed inputs, extra or missing output files and a missing `il2cpp/cpp.sha256` all trigger regeneration. Object checks, linking and package verification still run. Source packages, unpinned development builds and runs with `DN2CPP_*` diagnostic settings always regenerate.
+
 ## Fetch cache
 
 Pinned `FetchContent` dependencies (`Box2D`, `libogg`, `libvorbis`, `stb`, `Wuffs`, `LZ4`, `xxHash`, `bcdec`) clone once on the PC and atomically publish without `.git` into `%LOCALAPPDATA%\radical\fetch\<name>-<hash>`, reused via `FETCHCONTENT_SOURCE_DIR_<NAME>` across all checkouts. Explicit `-DFETCHCONTENT_SOURCE_DIR_<NAME>=<dir>` still overrides.
