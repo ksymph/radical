@@ -63,7 +63,9 @@ class BuilderTest(unittest.TestCase):
         # A real Ninja build with no compiler. Its output records the configured build type.
         (repo / "CMakeLists.txt").write_text(
             'cmake_minimum_required(VERSION 3.20)\nproject(fixture NONE)\nadd_custom_target(radical)\n'
-            'file(WRITE "${CMAKE_BINARY_DIR}/' + gate.EXE + '" "${CMAKE_BUILD_TYPE}")\n')
+            'if(RADICAL_PHYSICS3D)\nset(suffix "-3d")\nendif()\n'
+            'if(RADICAL_NAVMESH)\nstring(APPEND suffix "-nav")\nendif()\n'
+            'file(WRITE "${CMAKE_BINARY_DIR}/' + gate.EXE + '" "${CMAKE_BUILD_TYPE}${suffix}")\n')
         (repo / "tools/tests/test_host.py").write_text(
             'import unittest\nfrom pathlib import Path\nclass Test(unittest.TestCase):\n'
             f'    def test_clean(self): self.assertFalse(Path("build/{gate.EXE}").exists())\n')
@@ -97,10 +99,30 @@ class BuilderTest(unittest.TestCase):
         self.assertEqual(b.exe(self.commit).read_text(), "MinSizeRel")
 
     @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "needs CMake and Ninja")
+    def test_physics3d_separates_build_executable_and_run_keys(self):
+        b = self.b
+        plain = b.exe(self.commit)
+        physics = b.exe(self.commit, ("physics3d",))
+        both = b.exe(self.commit, ("physics3d", "navmesh"))
+        self.assertEqual(both.read_text(), "Debug-3d-nav")
+        self.assertEqual(physics.read_text(), "Debug-3d")
+        self.assertEqual(plain.read_text(), "Debug")
+        self.assertEqual((b.src / "build" / gate.EXE).read_text(), "Debug")
+        self.assertEqual(b.exe(self.commit), plain)
+        self.assertEqual(b.exe(self.commit, ("physics3d",)), physics)
+
+        def run_key(exe):
+            return gate.base_key(gate.base_key_fields(b.exe_keys[str(exe)], {"key": "ga"}, "game", "schemas",
+                                                      "pc", "g", {}, {"frames": 1}, b.src))
+        self.assertEqual(len({run_key(plain), run_key(physics), run_key(both)}), 3)
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ninja"), "needs CMake and Ninja")
     def test_mismatched_build_is_never_published(self):
-        with patch.object(gate, "configured_build_type", return_value="Release"):
-            with self.assertRaisesRegex(SystemExit, "refusing to cache"):
-                self.b.exe(self.commit)
+        for build_type, physics in (("Release", "OFF"), ("Debug", "ON")):
+            actual = {"CMAKE_BUILD_TYPE": build_type, "RADICAL_PHYSICS3D": physics, "RADICAL_NAVMESH": "OFF"}
+            with patch.object(gate, "configured_build", return_value=actual):
+                with self.assertRaisesRegex(SystemExit, "refusing to cache"):
+                    self.b.exe(self.commit)
         self.assertFalse(list((self.b.cache / "radical").glob(f"*/{gate.EXE}")))
 
     def test_cached_tool_suite_cannot_pick_up_a_previous_host(self):
@@ -169,6 +191,44 @@ class QueueTest(unittest.TestCase):
                 self.execute(self.job())
             self.assertIsNone(self.cache.lookup("test", "abc"))
 
+    def test_port_checker_must_pass_before_caching(self):
+        job = self.job()
+        job["ga"] = {"kept": self.root}
+        job["route"]["check"] = "check.py"
+        job["out"].mkdir()
+        checker = self.root / "check.py"
+        checker.write_text('import sys\nfrom pathlib import Path\n'
+                           'assert sys.argv[1:] == ["--check", str(Path.cwd() / "work")]\n'
+                           'assert Path("work/combat").is_file()\n')
+        with patch.object(gate, "run_route", side_effect=self.fresh):
+            self.assertNotEqual(self.execute(job)["rc"], 0)
+            self.assertIsNone(self.cache.lookup("test", "abc"))
+            (job["out"] / "work").mkdir()
+            (job["out"] / "work/combat").touch()
+            self.assertEqual(self.execute(job)["rc"], 0)
+            self.assertIsNotNone(self.cache.lookup("test", "abc"))
+
+    def test_superhot_uses_offline_package_and_bounded_silent_replay(self):
+        entry = gate.load_registry({}, include_unconfigured=True)["superhot"]
+        route = entry["routes"]["first-room-replay"]
+        calls = self.root / route["calls"]
+        calls.parent.mkdir(parents=True)
+        calls.touch()
+        package = self.root / "package"
+        job = dict(self.job(), route=route, exe="radical.exe", install=self.root / "game",
+                   ga={"dir": package}, port=self.root, route_root=self.root, schemas=self.root / "schemas",
+                   env=entry["env"], env_prefixes=("RADICAL_", "SUPERHOT_"), traces=entry["traces"])
+        with patch.dict(gate.os.environ, RADICAL_AUDIO="device", RADICAL_WINDOW="normal"), \
+                patch.object(gate.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            gate.run_route(job)
+        cmd, env = run.call_args.args[0], run.call_args.kwargs["env"]
+        self.assertEqual(cmd[cmd.index("--game-assembly") + 1], str(package / "GameAssembly.dll"))
+        self.assertNotIn("--il2cpp-data", cmd)
+        self.assertEqual(cmd[cmd.index("--frames") + 1], "930")
+        self.assertEqual((env["RADICAL_WINDOW"], env["RADICAL_AUDIO"]), ("hidden", "null"))
+        self.assertEqual(env["RADICAL_TEST_CALLS"], str(calls))
+        self.assertEqual(env["RADICAL_INPUT_SCRIPT"], str(self.root / route["input"]))
+
     def test_concurrent_miss_runs_once_and_restores_the_waiter(self):
         first, second = self.job(), self.job()
         second["out"] = self.root / "waiter"
@@ -197,6 +257,27 @@ class QueueTest(unittest.TestCase):
 
 
 class BatchTest(unittest.TestCase):
+    def test_optional_install_is_opt_in_for_batches_and_explicit_for_list(self):
+        with patch.dict(gate.os.environ, SUPERHOT_GAME=""):
+            self.assertNotIn("superhot", gate.load_registry({}))
+            entry = gate.load_registry({}, include_unconfigured=True)["superhot"]
+            self.assertTrue(gate.install_env_missing(entry))
+            self.assertEqual(entry["features"], ("physics3d", "navmesh"))
+        with patch.dict(gate.os.environ, SUPERHOT_GAME="game dir"):
+            entry = gate.load_registry({})["superhot"]
+            self.assertEqual(gate.game_install(entry, None), Path("game dir").resolve())
+            self.assertIn(entry["routes"]["first-room-replay"]["check"], entry["runtime"]["keep"])
+            self.assertIn(entry["runtime"]["schemas"], entry["runtime"]["keep"])
+
+    def test_engine_features_are_canonical_and_limited_to_known_switches(self):
+        cfg = {"gate": {"games": {"local": {"features": ["navmesh", "physics3d", "navmesh"]}}}}
+        reg = gate.load_registry(cfg)
+        self.assertEqual(reg["local"]["features"], ("physics3d", "navmesh"))
+        self.assertEqual(reg["t2d"]["features"], ())
+        cfg["gate"]["games"]["local"]["features"] = ["unknown"]
+        with self.assertRaisesRegex(SystemExit, "features"):
+            gate.load_registry(cfg)
+
     def test_changed_routes_bisect_separately_and_only_after_confirmation(self):
         changed = {("a", "level"): 2, ("b", "level"): 6}
         calls = []

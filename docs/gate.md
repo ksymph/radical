@@ -77,6 +77,19 @@ python -I tools/gate/batch.py --status                         # check before me
 | `fast` | Short gameplay/check routes per registered game. |
 | `full` | Tool tests, all Vita checks, and all full-length routes across registered games. |
 
+## SUPERHOT combat replay
+
+Set `SUPERHOT_GAME` to the installed game directory to include SUPERHOT in the default gate and integration batches. Without it, `--list` shows how to opt in and `--games superhot` fails with a setup hint. Other games need no SUPERHOT checkout, installation, PhysX build or Pillow.
+
+Use [superhot-radical](https://github.com/xob0t/superhot-radical) beside Radical or set `gate.ports.superhot`. The port's PC build prerequisites and Pillow are required for this route. The gate runs `port.py build` against the selected install to produce the offline dn2cpp package and Unity 2020 schemas. The port checks the game against its pack and the host checks the DLL against the package manifest.
+
+```sh
+python -I tools/gate/gate.py --games superhot --replay 3
+python -I tools/gate/gate.py --games superhot --routes first-room-replay
+```
+
+The 930-frame route runs at 30 Hz with Vita controls and post effects on PC. The port's `check_vita_replay.py --check` validates the three shots, three enemy deaths, playback and visible bodies and weapons. Each fresh run writes `check.log`. The gate also compares every state hash and 11 screenshots. This covers the first room only. It does not measure console performance.
+
 ## Adding a game (`tools/gate/games.json` or local `gate.games`)
 
 ```json
@@ -97,7 +110,11 @@ python -I tools/gate/batch.py --status                         # check before me
 }
 ```
 
-Optional keys: `runtime.staged` (`[{"env", "path", "optional"}]`), `runtime.keep`, `runtime.colab_linked`, `runtime.kind: "prebuilt"` (`game_assembly` + `il2cpp_data`), `death` prefix, `colab`, `gpu_cost` (`{"env", "budget_ms"}` or `false`), `vita` (`{"build", "build_env"}`), and per-route `death`, `expect` (required trace substrings), `calls_allow`, `args`, `shot_dirs`. Verify determinism of new routes with `--replay 3`.
+- `features` selects optional PC engine components from `physics3d` and `navmesh`. Each distinct set gets its own CMake directory, executable and run cache keys. Reports name the selected features per local game. The default enables neither.
+- `game_install.env` names an opt-in environment variable. A local `game_install.path` takes precedence. Use `{install}` in build commands to pass the same directory to the port.
+- For dn2cpp builds, list port-generated schemas and any Python route checker and its dependencies in `runtime.keep`. Set `runtime.schemas` to the retained schema directory (`--schemas` overrides it) and the route's `check` to the retained script. The gate invokes the script with `--check <run-work-directory>` after a successful exit. A failed check fails the route and prevents caching.
+
+Other optional keys include `runtime.staged` (`[{"env", "path", "optional"}]`), `runtime.colab_linked`, `runtime.kind: "prebuilt"` (`game_assembly` + `il2cpp_data`), `death` prefix, `colab`, `gpu_cost` (`{"env", "budget_ms"}` or `false`), `vita` (`{"build", "build_env"}`), and per-route `death`, `expect` (required trace substrings), `calls_allow`, `args`, `shot_dirs`. Verify determinism of new routes with `--replay 3`.
 
 ## Local config
 
