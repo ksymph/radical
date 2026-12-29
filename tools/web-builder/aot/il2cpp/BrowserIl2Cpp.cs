@@ -93,7 +93,8 @@ internal static class BrowserIl2Cpp
     }
 
     public static int Recover(string binaryPath, string metadataPath, string signaturesPath, string rewindOutDir,
-                              string version, string[] assemblies, bool exclude = false)
+                              string version, string[] assemblies, bool exclude = false,
+                              Func<MethodDef, bool> replacedByPort = null)
     {
         var sw = Stopwatch.StartNew();
         byte[] binBytes = File.ReadAllBytes(binaryPath);
@@ -136,6 +137,9 @@ internal static class BrowserIl2Cpp
         {
             if (!selected.Contains(method.DeclaringType.Assembly)) continue;
             if (!AssemblyEmitter.HasIlBody(method)) continue;
+            // Keep the emitter's method declaration and placeholder when a port
+            // unconditionally supplies the entire body in its repair pass.
+            if (replacedByPort?.Invoke(method) == true) continue;
             if (method.DeclaringType.GenericParameters.Length != 0 || method.GenericParameters.Length != 0)
             {
                 if (SharedBody(model, program, method) is { } open) work.Add((method, open));
