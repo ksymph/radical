@@ -33,7 +33,7 @@ Once the gameplay you want to measure matches Unity on PC, use that route as you
 
 For automated testing, use [xob0t/vitacompanion](https://github.com/xob0t/vitacompanion) for streamed installs and external performance readings. [Upstream VitaCompanion](https://github.com/devnoname120/vitacompanion) 1.13+ also works. Follow the [console instructions](vita-console.md) for the configured host, device lock, sandboxed saves and screen-off runs. Use PC or Vita3K for bulk shader compilation.
 
-Verify the installed build and confirm that the run reached the expensive part. Check for a specific event, such as a late wave of enemies or a boss attack. A route can reach the right scene and end before that event.
+Verify the installed build and confirm that the run reached the expensive part. Check for a specific event, such as a late wave of enemies or a boss attack. A route can reach the right scene and report a good median frame time even if it ends before that event.
 
 Use [frame and spike reports](vita-game.md) to focus on the slow interval. Compare the same workload before and after a change, then check that gameplay and image quality still hold up. [MRB](https://github.com/xob0t/mrb-radical/blob/main/scripts/vita/bench_full.py) and [SUPERHOT](https://github.com/xob0t/superhot-radical/blob/main/scripts/vita/check_perf.py) show different ways to do this.
 

@@ -14,7 +14,7 @@ An inactive GameObject `R` and its subtree are cut only if all hold (anything un
 
 `scan` compiles `tools/scene-cuts/Walkers.cs` (C# 5, Mono.Cecil 0.10) and emits call sites across kinds `walk`, `sibling`, `global`, `animation`, `binding`, and `load` (propagated from helper classes to calling MonoBehaviours as `via <Helper>`). `check` enforces every site is covered by `rules.json` (`write` refuses to run with uncovered sites).
 
-This example uses fictional classes. Review the scanned calls in your own build before choosing rules. See [Rubinite's rules](https://github.com/xob0t/rubinite-radical/blob/main/tools/scene_cuts/rules.json) and [how the port verifies its cuts](https://github.com/xob0t/rubinite-radical/blob/main/docs/vita.md#scene-cuts).
+This example uses fictional classes. Review the scanned calls in your own build before choosing rules. See [Rubinite's rules](https://github.com/xob0t/rubinite-radical/blob/main/tools/scene_cuts/rules.json) and [its scene-cut notes](https://github.com/xob0t/rubinite-radical/blob/main/docs/vita.md#scene-cuts).
 
 ```json
 {

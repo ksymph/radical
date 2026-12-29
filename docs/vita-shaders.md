@@ -45,7 +45,7 @@ Clean-room implementations matching Unity's documented shader semantics (no TMP 
 | `TextMeshPro/Mobile/Distance Field`, `TextMeshPro/Distance Field` (+ `SSD`) | Face/outline/underlay/glow SDF (`BEVEL_ON` omits bevel); Unity 6 TMP mesh UV layout |
 | `Legacy Shaders/Particles/*`, `Mobile/Particles/*`, `GUI/Text Shader`, `Unlit/*` | Alpha Blended, Additive, Additive Soft, Premultiply, Unlit Texture/Transparent/Cutout/Color |
 | `Hidden/BlitCopy` | Keep the source stable. [Texture packs](texture-pack.md) can pin its Cg digest, as in [T2D's pass declarations](https://github.com/xob0t/t2d-radical/blob/main/docs/atlas-repack.md). |
-| `Hidden/Internal-Colored` | Vertex colour multiplied by `_Color` when present |
+| `Hidden/Internal-Colored` | Vertex colour multiplied by `_Color` when present. `cg_programs_test` pins both shader source digests. |
 | `Hidden/PostProcessing/Uber` | `VIGNETTE` + `FINALPASS` + passthrough subset (`allowed_keywords`; excludes bloom/grading/grain/distort/CA) |
 
 Not yet built in: `multi_compile_fog`, `SOFTPARTICLES_ON`, instancing, TMP bevel, linear colour space, `Particles/Standard Unlit`, `TextMeshPro/Bitmap`.
