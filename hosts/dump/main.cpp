@@ -533,14 +533,17 @@ int show_bundle(AssetDatabase& db, StdFileSystem& fs, const std::string& path) {
     }
     std::printf("bundle format %u, %s / %s, %zu blocks, %zu members\n", b->format(), b->engine_version().c_str(),
                 b->revision().c_str(), b->blocks().size(), b->entries().size());
+    const std::string* fallback_ver = nullptr;
+    if (!db.data_dir().empty()) {
+        const std::string& gv = db.game_unity_version();
+        if (!gv.empty()) fallback_ver = &gv;
+    }
+    if (!fallback_ver && !SerializedFile::is_stripped_version(b->revision())) {
+        fallback_ver = &b->revision();
+    }
     for (const Bundle::Entry& e : b->entries()) {
         std::printf("member %s  offset %" PRIu64 " size %" PRIu64 " flags %u\n", e.path.c_str(), e.offset, e.size, e.flags);
         if (!(e.flags & 4)) continue;
-        const std::string& gv = db.game_unity_version();
-        const std::string* fallback_ver = !gv.empty()
-                                              ? &gv
-                                              : (!SerializedFile::is_stripped_version(b->revision()) ? &b->revision()
-                                                                                                     : nullptr);
         std::unique_ptr<SerializedFile> sf =
             SerializedFile::open(b->open_entry(e), e.path, &db.schemas(), &error, fallback_ver);
         if (!sf) {
