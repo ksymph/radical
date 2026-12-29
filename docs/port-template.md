@@ -25,8 +25,13 @@ Build [Radical](../AGENTS.md#build-and-run) and set `MONO_CECIL` to the Mono.Cec
 
 Disable store integration in the port. Never launch the shipped executable or GameAssembly. Keep the game install and player saves read-only.
 
-- `python -I port.py build --unity <unity-version>` generates schemas, builds the Windows x64 dn2cpp package and audits Unity icalls. Add `--2d` if both Physics3D and navigation are disabled. Use `python -I port.py audit` with the same settings to repeat the audit. Resolve critical gaps before playtesting.
-- `python -I port.py run --frames 120` runs a short, hidden, muted check with the verified offline package. Adjust the frame limit to the game. Use `--route <file>` for [repeatable input](run-harness.md).
+`python -I port.py build --unity <unity-version> --2d` generates schemas, builds the Windows x64 Release dn2cpp package and [audits Unity icalls](port-workflow.md#audit-unity-icalls) for Radical's default CMake settings. Repeat the audit with `python -I port.py audit --2d`.
+
+On both commands, `--2d` means `--no-physics3d --no-navmesh`. These flags configure only the audit. With no flags the audit assumes both features are enabled. If you enabled just one, pass only the flag for the disabled feature.
+
+The standalone audit also accepts the pipeline's work directory and configuration. For example, `python -I port.py audit --work work/alternate --config Master --no-navmesh` checks an existing x64 dn2cpp Master build with Physics3D alone.
+
+Resolve critical gaps before playtesting. `python -I port.py run --frames 120` runs a short, hidden, muted check with the verified offline package. Adjust the frame limit to the game. Use `--route <file>` for [repeatable input](run-harness.md).
 
 The default pack has no console settings. See the [target guides](port-workflow.md#check-the-target-platform) for other builds. If you already have a Vita title ID, the [Vita guide](port-vita.md) explains the optional initialization flags.
 
