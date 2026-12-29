@@ -417,7 +417,8 @@ bool natively_serialized(Il2CppClass* k) {
 
 bool gradient_has_color_space(const ser::SerializedFile* file) {
     if (!file) return true;  // default to Unity 2022.2+ / 6000.x layout
-    const std::string& v = file->unity_version();
+    const std::string& v = file->effective_unity_version();
+    if (ser::SerializedFile::is_stripped_version(v)) return true;
     int major = 0, minor = 0;
     if (std::sscanf(v.c_str(), "%d.%d", &major, &minor) < 2) return true;
     return major > 2022 || (major == 2022 && minor >= 2);

@@ -744,6 +744,8 @@ void test_stripped_version_0_0_0_fallback() {
     expect(sf != nullptr, "stripped 0.0.0 SerializedFile opens");
     if (!sf) return;
     expect_eq(sf->unity_version(), std::string("0.0.0"), "raw file version is 0.0.0");
+    expect_eq(sf->effective_unity_version(), std::string("6000.0.61f1"),
+              "effective_unity_version resolves stripped 0.0.0 file to globalgamemanagers 6000.0.61f1");
     expect(sf->schema() != nullptr && sf->schema()->unity_version() == "6000.0.61f1",
            "0.0.0 bundle file falls back to globalgamemanagers 6000.0.61f1 schema");
     expect(db.schemas().exact("6000.0.61f1"), "exact 6000.0.61f1 schema was loaded");
@@ -755,6 +757,83 @@ void test_stripped_version_0_0_0_fallback() {
     expect(db.load(db.find(sf, 1), ab) && ab.name == "stripped_bundle" && ab.container.size() == 1 &&
                ab.container[0].path == "Assets/Data/Config.json",
            "stripped 0.0.0 AssetBundle (class 142) deserializes using fallback schema");
+
+    // Direct SerializedFile::open() effective_unity_version() edge cases:
+    const std::string fb_u6 = "6000.0.61f1";
+    const std::string fb_stripped = "0.0.0";
+    // 1. Stripped 0.0.0 opened with fallback and no SchemaSet.
+    {
+        auto direct = SerializedFile::open(std::make_unique<MemoryFile>(sf_stripped), "CAB-direct-fb", nullptr,
+                                           nullptr, &fb_u6);
+        expect(direct != nullptr, "stripped 0.0.0 opens directly with fallback and null schemas");
+        if (direct) {
+            expect_eq(direct->unity_version(), std::string("0.0.0"), "direct fallback preserves raw 0.0.0");
+            expect_eq(direct->effective_unity_version(), fb_u6,
+                      "direct fallback populates effective_unity_version without schemas");
+        }
+    }
+    // 2. Stripped 0.0.0 opened without fallback and without SchemaSet -> stays stripped.
+    {
+        auto no_fb = SerializedFile::open(std::make_unique<MemoryFile>(sf_stripped), "CAB-no-fb", nullptr);
+        expect(no_fb != nullptr, "stripped 0.0.0 opens without fallback or schemas");
+        if (no_fb) {
+            expect_eq(no_fb->unity_version(), std::string("0.0.0"), "no-fallback raw version is 0.0.0");
+            expect_eq(no_fb->effective_unity_version(), std::string("0.0.0"),
+                      "no-fallback effective_unity_version remains 0.0.0");
+            expect(SerializedFile::is_stripped_version(no_fb->effective_unity_version()),
+                   "no-fallback effective_unity_version is still flagged stripped");
+        }
+    }
+    // 3. Stripped 0.0.0 opened with a stripped fallback -> ignored, stays stripped.
+    {
+        auto stripped_fb = SerializedFile::open(std::make_unique<MemoryFile>(sf_stripped), "CAB-stripped-fb", nullptr,
+                                                nullptr, &fb_stripped);
+        expect(stripped_fb != nullptr, "stripped 0.0.0 opens with stripped fallback");
+        if (stripped_fb) {
+            expect_eq(stripped_fb->effective_unity_version(), std::string("0.0.0"),
+                      "stripped fallback is ignored for effective_unity_version");
+        }
+    }
+    // 4. Stripped 0.0.0 opened without explicit fallback, but with a SchemaSet that already loaded 6000.0.61f1.
+    {
+        auto from_schema = SerializedFile::open(std::make_unique<MemoryFile>(sf_stripped), "CAB-schema-fb",
+                                                &db.schemas());
+        expect(from_schema != nullptr, "stripped 0.0.0 opens with populated SchemaSet");
+        if (from_schema) {
+            expect_eq(from_schema->unity_version(), std::string("0.0.0"), "schema fallback preserves raw 0.0.0");
+            expect_eq(from_schema->effective_unity_version(), fb_u6,
+                      "schema fallback populates effective_unity_version from resolved schema");
+        }
+    }
+    // 5. Non-stripped file ignores fallback_unity_version.
+    {
+        std::vector<uint8_t> sf_legacy = build_v22_file("2021.3.45f1", false, {}, {});
+        auto non_stripped = SerializedFile::open(std::make_unique<MemoryFile>(sf_legacy), "legacy.assets", nullptr,
+                                                 nullptr, &fb_u6);
+        expect(non_stripped != nullptr, "non-stripped file opens with fallback");
+        if (non_stripped) {
+            expect_eq(non_stripped->unity_version(), std::string("2021.3.45f1"), "non-stripped raw version preserved");
+            expect_eq(non_stripped->effective_unity_version(), std::string("2021.3.45f1"),
+                      "non-stripped file ignores fallback_unity_version");
+        }
+    }
+    // 6. Stripped 0.0.0 bundle file without globalgamemanagers falls back to non-stripped bundle revision.
+    {
+        MemFS no_ggm_fs;
+        no_ggm_fs.put("schemas/6000.0.61f1.bin", build_rtts_schema("6000.0.61f1", {t_text, t_ab}));
+        auto rev_bundle = Bundle::open(std::make_shared<MemoryFile>(
+            build_unityfs_bundle({{"CAB-rev-fb", 4, sf_stripped}}, "6000.0.61f1")));
+        expect(rev_bundle != nullptr, "bundle with non-stripped revision opens");
+        AssetDatabase no_ggm_db(no_ggm_fs, "data", "schemas");
+        no_ggm_db.mount_bundle(rev_bundle);
+        SerializedFile* rev_sf = no_ggm_db.file("CAB-rev-fb");
+        expect(rev_sf != nullptr, "stripped 0.0.0 file opens with bundle revision fallback");
+        if (rev_sf) {
+            expect_eq(rev_sf->unity_version(), std::string("0.0.0"), "bundle-rev fallback preserves raw 0.0.0");
+            expect_eq(rev_sf->effective_unity_version(), std::string("6000.0.61f1"),
+                      "bundle-rev fallback sets effective_unity_version to bundle revision");
+        }
+    }
 }
 
 void test_assetbundle_lookup_and_streamed_scene() {

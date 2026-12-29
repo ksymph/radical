@@ -36,6 +36,8 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
+#include "serialize/bundle.h"
 #include "serialize/io.h"
 #include "serialize/serialized_file.h"
 #include "test_assert.h"
@@ -1084,9 +1086,9 @@ void test_gradient(MockHeap& heap) {
         cleanup(gm->ptr);
     }
 
-    // Legacy Unity pre-2022.2 (168-byte) Gradient binary deserialization via a synthetic 2021.3.45f1 SerializedFile.
+    // Legacy Unity pre-2022.2 (168-byte) and stripped "0.0.0" AssetBundle Gradient deserialization.
     {
-        auto make_legacy_sf = [](const char* ver_str) {
+        auto make_sf_bytes = [](const char* ver_str) {
             std::vector<uint8_t> meta;
             for (const char* p = ver_str; *p; ++p) meta.push_back(uint8_t(*p));
             meta.push_back(0);
@@ -1114,8 +1116,12 @@ void test_gradient(MockHeap& heap) {
             be32(8, 17);
             be32(12, total);
             std::memcpy(bytes.data() + 20, meta.data(), meta.size());
-            return serialize::SerializedFile::open(std::make_unique<serialize::MemoryFile>(std::move(bytes)),
-                                                   "legacy.assets", nullptr);
+            return bytes;
+        };
+        auto make_legacy_sf = [&](const char* ver_str, const std::string* fallback = nullptr) {
+            return serialize::SerializedFile::open(
+                std::make_unique<serialize::MemoryFile>(make_sf_bytes(ver_str)), "legacy.assets", nullptr, nullptr,
+                fallback);
         };
         auto legacy_sf = make_legacy_sf("2021.3.45f1");
         expect(legacy_sf != nullptr && legacy_sf->unity_version() == "2021.3.45f1",
@@ -1146,6 +1152,140 @@ void test_gradient(MockHeap& heap) {
             expect_near(c.b, 1.0f, 1e-4f, "legacy 168-byte Fixed Gradient eval(0.5) picks second key");
             expect_near(c.a, 0.75f, 1e-4f, "legacy 168-byte Fixed Gradient alpha");
             cleanup(lgm->ptr);
+        }
+
+        // Stripped "0.0.0" SerializedFile mounted in a Unity 6 AssetDatabase (globalgamemanagers = 6000.0.61f1)
+        // must read the 164-byte Unity 2022.2+/6000.x Gradient layout (with m_ColorSpace), never overflowing.
+        struct LocalMemFS : serialize::IFileSystem {
+            std::unordered_map<std::string, std::vector<uint8_t>> files;
+            std::unique_ptr<serialize::IFile> open(const std::string& p) override {
+                std::string k = p;
+                for (char& ch : k)
+                    if (ch == '\\') ch = '/';
+                auto it = files.find(k);
+                if (it == files.end()) return nullptr;
+                return std::make_unique<serialize::MemoryFile>(it->second);
+            }
+        } local_fs;
+        local_fs.files["data/globalgamemanagers"] = make_sf_bytes("6000.0.61f1");
+        // Build an uncompressed UnityFS bundle containing a stripped "0.0.0" CAB member.
+        std::vector<uint8_t> cab_bytes = make_sf_bytes("0.0.0");
+        auto build_uncompressed_bundle = [&](const std::string& entry_name, const std::vector<uint8_t>& data) {
+            std::vector<uint8_t> out;
+            auto push_cstr = [&](std::vector<uint8_t>& v, const std::string& s) {
+                v.insert(v.end(), s.begin(), s.end());
+                v.push_back(0);
+            };
+            auto push_be16 = [&](std::vector<uint8_t>& v, uint16_t x) {
+                v.push_back(uint8_t(x >> 8));
+                v.push_back(uint8_t(x));
+            };
+            auto push_be32 = [&](std::vector<uint8_t>& v, uint32_t x) {
+                for (int s = 24; s >= 0; s -= 8) v.push_back(uint8_t(x >> s));
+            };
+            auto push_be64 = [&](std::vector<uint8_t>& v, uint64_t x) {
+                for (int s = 56; s >= 0; s -= 8) v.push_back(uint8_t(x >> s));
+            };
+            std::vector<uint8_t> binfo;
+            binfo.insert(binfo.end(), 16, 0);          // hash
+            push_be32(binfo, 1);                       // 1 block
+            push_be32(binfo, uint32_t(data.size()));   // uncompressed
+            push_be32(binfo, uint32_t(data.size()));   // compressed (none)
+            push_be16(binfo, 0);                       // flags = uncompressed
+            push_be32(binfo, 1);                       // 1 entry
+            push_be64(binfo, 0);                       // offset
+            push_be64(binfo, uint64_t(data.size()));   // size
+            push_be32(binfo, 4);                       // flags = serialized file
+            push_cstr(binfo, entry_name);
+
+            push_cstr(out, "UnityFS");
+            push_be32(out, 6);
+            push_cstr(out, "5.x.x");
+            push_cstr(out, "0.0.0");
+            const size_t size_pos = out.size();
+            push_be64(out, 0);                         // placeholder total size
+            push_be32(out, uint32_t(binfo.size()));    // compressed blocks info
+            push_be32(out, uint32_t(binfo.size()));    // uncompressed blocks info
+            push_be32(out, 0x40u);                     // flags: uncompressed, info at start
+            out.insert(out.end(), binfo.begin(), binfo.end());
+            out.insert(out.end(), data.begin(), data.end());
+            const uint64_t total = out.size();
+            for (int i = 0; i < 8; ++i) out[size_pos + size_t(i)] = uint8_t(total >> (56 - 8 * i));
+            return out;
+        };
+        auto stripped_bundle = serialize::Bundle::open(
+            std::make_shared<serialize::MemoryFile>(build_uncompressed_bundle("CAB-stripped-grad", cab_bytes)));
+        expect(stripped_bundle != nullptr, "synthetic stripped Gradient bundle opens");
+        serialize::AssetDatabase local_db(local_fs, "data", "schemas");
+        local_db.mount_bundle(stripped_bundle);
+        serialize::SerializedFile* stripped_sf = local_db.file("CAB-stripped-grad");
+        expect(stripped_sf != nullptr, "stripped 0.0.0 CAB opens via AssetDatabase");
+        if (stripped_sf) {
+            expect_eq(stripped_sf->unity_version(), std::string("0.0.0"), "mounted CAB raw version is 0.0.0");
+            expect_eq(stripped_sf->effective_unity_version(), std::string("6000.0.61f1"),
+                      "mounted CAB effective version resolves from globalgamemanagers");
+            // Build a 164-byte Unity 6 Gradient with m_ColorSpace = Linear (1) and m_Mode = Blend (0).
+            std::vector<uint8_t> bin164 = bin;
+            bin164[160] = 0;                 // mode = Blend
+            bin164[161] = uint8_t(int8_t(1)); // colorSpace = Linear
+            bin164[162] = 2;                 // color_count
+            bin164[163] = 2;                 // alpha_count
+            Il2CppObject* sholder = heap.alloc_obj(cls_holder.get());
+            auto sres = assets::read_managed_fields(sholder, reinterpret_cast<Il2CppClass*>(cls_holder.get()),
+                                                    bin164.data(), bin164.size(), stripped_sf,
+                                                    "StrippedBundleGradientHolder");
+            expect(sres.complete && sres.error.empty(),
+                   "stripped 0.0.0 Unity 6 bundle deserializes 164-byte Gradient without running past end");
+            auto* shm = reinterpret_cast<HolderObj*>(sholder);
+            if (shm->grad) {
+                auto* sgm = reinterpret_cast<ManagedGradientObj*>(shm->grad);
+                expect_eq(get_mode(sgm->ptr), 0, "stripped Unity 6 Gradient preserved mode");
+                expect_eq(get_cs(sgm->ptr), 1, "stripped Unity 6 Gradient preserved Linear colorSpace");
+                eval(sgm->ptr, 0.5f, &c);
+                expect_near(c.r, 0.5f, 1e-4f, "stripped Unity 6 Gradient eval(0.5).r");
+                expect_near(c.a, 0.75f, 1e-4f, "stripped Unity 6 Gradient eval(0.5).a");
+                cleanup(sgm->ptr);
+            }
+        }
+
+        // Stripped "0.0.0" SerializedFile opened WITHOUT any fallback must still default to 164-byte Unity 2022.2+ layout.
+        {
+            auto no_fb_sf = make_legacy_sf("0.0.0");
+            expect(no_fb_sf != nullptr && no_fb_sf->effective_unity_version() == "0.0.0",
+                   "stripped 0.0.0 without fallback opens");
+            Il2CppObject* nfholder = heap.alloc_obj(cls_holder.get());
+            auto nfres = assets::read_managed_fields(nfholder, reinterpret_cast<Il2CppClass*>(cls_holder.get()),
+                                                     bin.data(), bin.size(), no_fb_sf.get(),
+                                                     "StrippedNoFallbackGradientHolder");
+            expect(nfres.complete && nfres.error.empty(),
+                   "stripped 0.0.0 without fallback defaults to 164-byte Unity 2022.2+ Gradient layout");
+            auto* nfhm = reinterpret_cast<HolderObj*>(nfholder);
+            if (nfhm->grad) {
+                auto* nfgm = reinterpret_cast<ManagedGradientObj*>(nfhm->grad);
+                expect_eq(get_cs(nfgm->ptr), 0, "no-fallback stripped Gradient read Gamma colorSpace");
+                cleanup(nfgm->ptr);
+            }
+        }
+
+        // Stripped "0.0.0" SerializedFile opened WITH a legacy 2021.3.45f1 fallback reads the 168-byte layout.
+        {
+            const std::string legacy_fb = "2021.3.45f1";
+            auto legacy_fb_sf = make_legacy_sf("0.0.0", &legacy_fb);
+            expect(legacy_fb_sf != nullptr && legacy_fb_sf->effective_unity_version() == legacy_fb,
+                   "stripped 0.0.0 with legacy fallback resolves to 2021.3.45f1");
+            Il2CppObject* lfholder = heap.alloc_obj(cls_holder.get());
+            auto lfres = assets::read_managed_fields(lfholder, reinterpret_cast<Il2CppClass*>(cls_holder.get()),
+                                                     bin168.data(), bin168.size(), legacy_fb_sf.get(),
+                                                     "StrippedLegacyFallbackGradientHolder");
+            expect(lfres.complete && lfres.error.empty(),
+                   "stripped 0.0.0 with legacy 2021.3 fallback deserializes 168-byte Gradient");
+            auto* lfhm = reinterpret_cast<HolderObj*>(lfholder);
+            if (lfhm->grad) {
+                auto* lfgm = reinterpret_cast<ManagedGradientObj*>(lfhm->grad);
+                expect_eq(get_mode(lfgm->ptr), 1, "stripped legacy-fallback Gradient preserved Fixed mode");
+                expect_eq(get_cs(lfgm->ptr), -1, "stripped legacy-fallback Gradient colorSpace is -1");
+                cleanup(lfgm->ptr);
+            }
         }
     }
 
