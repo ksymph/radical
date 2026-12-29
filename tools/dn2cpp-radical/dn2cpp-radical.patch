@@ -3358,7 +3358,7 @@ index fb9a1a4..96c7d10 100644
                      // SetValue that runs the getter to initialize the type reports it.
                      if (uninitialized is not null)
 diff --git a/src/Dn2Cpp.Transpiler/CppEmitter.cs b/src/Dn2Cpp.Transpiler/CppEmitter.cs
-index 03b013e..5db5750 100644
+index 03b013e..fbba36b 100644
 --- a/src/Dn2Cpp.Transpiler/CppEmitter.cs
 +++ b/src/Dn2Cpp.Transpiler/CppEmitter.cs
 @@ -3724,6 +3724,30 @@ internal sealed partial class CppEmitter
@@ -3464,7 +3464,20 @@ index 03b013e..5db5750 100644
          if (taskCache)
          {
              switch (ct)
-@@ -10255,6 +10280,11 @@ internal sealed class CppOutput
+@@ -9783,9 +9808,10 @@ internal sealed partial class CppEmitter
+         o.Data.AppendLine("// ---- static array-init blobs (RVA field data) ----");
+         for (int i = 0; i < _literals.Blobs.Count; i++)
+         {
+-            o.Header.AppendLine($"extern const uint8_t blob_{i}[];");
++            // CreateSpan<T> reads these shared bytes in place, including as doubles on ARMv7.
++            o.Header.AppendLine($"alignas(8) extern const uint8_t blob_{i}[];");
+             var sb = o.BeginDataBlock();
+-            sb.Append($"const uint8_t blob_{i}[] = {{ ");
++            sb.Append($"alignas(8) const uint8_t blob_{i}[] = {{ ");
+             var bytes = _literals.Blobs[i];
+             for (int j = 0; j < bytes.Length; j++)
+             {
+@@ -10255,6 +10281,11 @@ internal sealed class CppOutput
          _metaBytes += block.Length + 1;
      }
  
