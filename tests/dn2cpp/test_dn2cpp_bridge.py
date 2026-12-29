@@ -22,6 +22,68 @@ from native_invokers_test import (  # noqa: E402
 )
 
 
+# C# 9+ covariant-return override of a closed generic base over a non-generic root.
+# Compiled with Roslyn csc.dll from the .NET SDK (stock .NET Framework csc.exe is C# 5)
+# so the compiler emits a real .override (MethodImpl) row targeting CovGenBase<int>::Create.
+# Declared with CovDogLeaf before CovNonGenRoot so both MethodImpl resolution and
+# TopologicalByBase generic-base ordering are exercised together.
+COVARIANT_OVERRIDE_CS = r"""
+namespace RadicalCovariantTest
+{
+    public class CovAnimal
+    {
+        public virtual string Kind() => "animal";
+    }
+
+    public class CovDog : CovAnimal
+    {
+        public override string Kind() => "dog";
+    }
+
+    public class CovDogLeaf : CovGenBase<int>
+    {
+        public override CovDog Create() => new CovDog();
+    }
+
+    public class CovGenBase<T> : CovNonGenRoot
+    {
+        public virtual CovAnimal Create() => new CovAnimal();
+    }
+
+    public class CovNonGenRoot
+    {
+        public virtual int Code() => 42;
+    }
+
+    public static class CovProbe
+    {
+        public static int Run()
+        {
+            CovGenBase<int> b0 = new CovGenBase<int>();
+            if (b0.Code() != 42 || b0.Create().Kind() != "animal") return 1;
+            CovGenBase<int> b = new CovDogLeaf();
+            if (b.Code() != 42) return 2;
+            CovAnimal a = b.Create();
+            if (!(a is CovDog)) return 3;
+            if (a.Kind() != "dog") return 4;
+            CovNonGenRoot r = b;
+            if (r.Code() != 42) return 5;
+            return 0;
+        }
+    }
+}
+"""
+
+
+def _roslyn_csc(sdks_output, major):
+    for ver, base in re.findall(r"^(\d+\.[^\s]+)\s+\[([^\]]+)\]", sdks_output, re.M):
+        if int(ver.split(".", 1)[0]) >= major:
+            cand = Path(base) / ver / "Roslyn" / "bincore" / "csc.dll"
+            if cand.is_file():
+                return cand
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.set_defaults(arch="x64", config="Release", backend="dn2cpp")
@@ -53,7 +115,8 @@ def main():
             return SKIP
         # dotnet_framework_dir falls back to the latest installed runtime when the requested one is absent.
         sdks = run([p.dotnet, "--list-sdks"], "dotnet --list-sdks", 30).stdout
-        if not fw.name.startswith(f"{major}.") or not any(int(v) >= major for v in re.findall(r"^(\d+)\.", sdks, re.M)):
+        roslyn_csc = _roslyn_csc(sdks, major)
+        if not fw.name.startswith(f"{major}.") or not roslyn_csc:
             print(f"SKIP: need a .NET {major} runtime and compatible SDK (RADICAL_DOTNET)")
             return SKIP
 
@@ -64,14 +127,14 @@ def main():
             os.environ["ArtifactsPath"] = str(Path(tmp) / "msbuild")
             fingerprint = source_fingerprint(source, p.dotnet, p.dn2cpp_project)
             cli = cached_cli(work / "dn2cpp-cli", fingerprint, p.dotnet, p.dn2cpp, p.dn2cpp_project)
-            check_bridge(p, csc, cli, fw, Path(tmp), args.runtime_build)
+            check_bridge(p, csc, roslyn_csc, cli, fw, Path(tmp), args.runtime_build)
     except (Fail, vita.Failed) as e:
         print(f"FAIL: {e}")
         return 1
     return 0
 
 
-def check_bridge(p, csc, cli, fw, work, runtime_build):
+def check_bridge(p, csc, roslyn_csc, cli, fw, work, runtime_build):
     gen_dir = work / "gen"
     env = clean_env()
     env["DOTNET_PROCESSOR_COUNT"] = "2"
@@ -80,6 +143,17 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
     test_dll = work / "UnityBridgeTest.dll"
     run([csc, "/nologo", "/target:library", f"/out:{test_dll}", ROOT / "tests" / "dn2cpp" / "UnityBridgeTest.cs"],
         "csc UnityBridgeTest.cs", CSC_TIMEOUT)
+
+    # 1a. Compile CovariantOverride.cs with Roslyn csc.dll (C# 9+ covariant return override)
+    cov_cs = work / "CovariantOverride.cs"
+    cov_dll = work / "CovariantOverride.dll"
+    cov_cs.write_text(COVARIANT_OVERRIDE_CS, encoding="utf-8")
+    run([
+        p.dotnet, roslyn_csc, "-nologo", "-target:library", "-nostdlib",
+        f"-r:{fw / 'System.Private.CoreLib.dll'}",
+        f"-r:{fw / 'System.Runtime.dll'}",
+        f"-out:{cov_dll}", cov_cs,
+    ], "roslyn csc CovariantOverride.cs", CSC_TIMEOUT, env=env)
 
     # 1b. Verify the trailing-catch regression methods actually compile to IL whose catch handler(s)
     #     end at ilBytes.Length (1 clause for TrailingCatchLoop & NestedTrailingCatchInTry, 2 for
@@ -101,8 +175,11 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
         "verify trailing-catch IL", 60, cwd=work)
 
     # 2. Transpile against the same CoreLib as tools/recovered/build.py.
-    run([p.dotnet, "--fx-version", fw.name, cli, test_dll, "--auto-ref", "--no-ildiet", "-o", gen_dir],
-        "transpile UnityBridgeTest.dll", TRANSPILE_TIMEOUT, env=env)
+    run([
+        p.dotnet, "--fx-version", fw.name, cli, test_dll,
+        "-r", cov_dll, "--root-assembly", "CovariantOverride",
+        "--auto-ref", "--no-ildiet", "-o", gen_dir,
+    ], "transpile UnityBridgeTest.dll", TRANSPILE_TIMEOUT, env=env)
 
     # 2b. The generated code dirties a reference store's destination BEFORE the store (dn2cpp_gc_write_barrier): a
     # world stop between the two then finds the value still in its temp. A field store into `tN` followed by
@@ -244,6 +321,101 @@ def check_bridge(p, csc, cli, fw, work, runtime_build):
     for line in blobs:
         if "alignas(8)" not in line:
             sys.exit(f"FAIL: RVA blob lacks 8-byte alignment: {line}")
+
+    # 2g. Re-entrant CompleteMembers vtable regression: preserved derived generic classes
+    #     must have finalizer == nullptr and the exact same vtable slot count as their
+    #     non-preserved sibling DerivedA (never shifted down to slot 0).
+    vt_entries = {}
+    for m in re.finditer(r"static const void\* (vt_\w+)\[\] = \{([^}]*)\};", all_gen_text):
+        vt_entries[m.group(1)] = [e.strip() for e in m.group(2).split(",") if e.strip()]
+
+    def _type_info_vtable_and_finalizer(ti_pattern):
+        hits = re.findall(
+            r"(?:const )?Dn2CppTypeInfo (" + ti_pattern + r") = \{([^\n]+)\};",
+            all_gen_text,
+        )
+        out = {}
+        for sym, body in hits:
+            # Split top-level comma-separated fields of Dn2CppTypeInfo hot record,
+            # respecting "..." string literals (and \" escapes).
+            fields = []
+            depth = 0
+            in_str = False
+            escape = False
+            start = 0
+            for idx, ch in enumerate(body):
+                if in_str:
+                    if escape:
+                        escape = False
+                    elif ch == "\\":
+                        escape = True
+                    elif ch == '"':
+                        in_str = False
+                    continue
+                if ch == '"':
+                    in_str = True
+                elif ch in "({":
+                    depth += 1
+                elif ch in ")}":
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    fields.append(body[start:idx].strip())
+                    start = idx + 1
+            fields.append(body[start:].strip())
+            # hot[2] = Vtable, hot[9] = enumOrFinalizer
+            out[sym] = (fields[2], fields[9])
+        return out
+
+    for prefix, suffix in (
+        ("ReentrantDerived", "Int32"),
+        ("ReentrantDerived", "String"),
+        ("IfaceDerived", "Int32"),
+        ("IfaceDerived", "String"),
+    ):
+        a_infos = _type_info_vtable_and_finalizer(rf"ti_RadicalBridgeTest_{prefix}A_{suffix}\w*")
+        b_infos = _type_info_vtable_and_finalizer(rf"ti_RadicalBridgeTest_{prefix}B_{suffix}\w*")
+        if len(a_infos) != 1 or len(b_infos) != 1:
+            sys.exit(f"FAIL: expected 1 TypeInfo each for {prefix}A/B_{suffix}, got A={list(a_infos)} B={list(b_infos)}")
+        (a_sym, (a_vt, a_fin)), = a_infos.items()
+        (b_sym, (b_vt, b_fin)), = b_infos.items()
+        if b_fin != "nullptr":
+            sys.exit(f"FAIL: {b_sym} has non-null finalizer {b_fin!r} (corrupted vtable slot 0)")
+        if a_vt not in vt_entries or b_vt not in vt_entries:
+            sys.exit(f"FAIL: missing vtable array definition for {a_sym} ({a_vt}) or {b_sym} ({b_vt})")
+        if len(vt_entries[a_vt]) != len(vt_entries[b_vt]):
+            sys.exit(f"FAIL: vtable slot count mismatch: {a_sym} ({a_vt}) has {len(vt_entries[a_vt])} slots, "
+                     f"{b_sym} ({b_vt}) has {len(vt_entries[b_vt])} slots")
+
+    # Covariant-return override regression (CovDogLeaf : CovGenBase<int> : CovNonGenRoot):
+    # CovDogLeaf.Create must override CovGenBase<int>.Create's exact vtable slot via its
+    # Roslyn-emitted .override (MethodImpl) row without adding an extra slot or shifting Code().
+    cov_root = _type_info_vtable_and_finalizer(r"ti_RadicalCovariantTest_CovNonGenRoot")
+    cov_base = _type_info_vtable_and_finalizer(r"ti_RadicalCovariantTest_CovGenBase_Int32\w*")
+    cov_leaf = _type_info_vtable_and_finalizer(r"ti_RadicalCovariantTest_CovDogLeaf")
+    if len(cov_root) != 1 or len(cov_base) != 1 or len(cov_leaf) != 1:
+        sys.exit(f"FAIL: expected 1 TypeInfo each for CovNonGenRoot/CovGenBase_Int32/CovDogLeaf, "
+                 f"got root={list(cov_root)} base={list(cov_base)} leaf={list(cov_leaf)}")
+    (root_sym, (root_vt, root_fin)), = cov_root.items()
+    (base_sym, (base_vt, base_fin)), = cov_base.items()
+    (leaf_sym, (leaf_vt, leaf_fin)), = cov_leaf.items()
+    for sym, vt, fin in ((root_sym, root_vt, root_fin), (base_sym, base_vt, base_fin), (leaf_sym, leaf_vt, leaf_fin)):
+        if fin != "nullptr":
+            sys.exit(f"FAIL: {sym} has non-null finalizer {fin!r}")
+        if vt not in vt_entries:
+            sys.exit(f"FAIL: missing vtable array definition for {sym} ({vt})")
+    if len(vt_entries[leaf_vt]) != len(vt_entries[base_vt]):
+        sys.exit(f"FAIL: covariant override slot count mismatch: {base_sym} ({base_vt}) has "
+                 f"{len(vt_entries[base_vt])} slots, {leaf_sym} ({leaf_vt}) has {len(vt_entries[leaf_vt])} slots")
+    code_slots = [i for i, e in enumerate(vt_entries[root_vt]) if "CovNonGenRoot_Code_m" in e]
+    base_create_slots = [i for i, e in enumerate(vt_entries[base_vt]) if "CovGenBase_1_Create_m" in e]
+    leaf_create_slots = [i for i, e in enumerate(vt_entries[leaf_vt]) if "CovDogLeaf_Create_m" in e]
+    if len(code_slots) != 1 or len(base_create_slots) != 1 or leaf_create_slots != base_create_slots:
+        sys.exit(f"FAIL: covariant vtable slot binding mismatch: Code={code_slots} "
+                 f"base.Create={base_create_slots} leaf.Create={leaf_create_slots}")
+    code_slot = code_slots[0]
+    if "CovNonGenRoot_Code_m" not in vt_entries[base_vt][code_slot] or "CovNonGenRoot_Code_m" not in vt_entries[leaf_vt][code_slot]:
+        sys.exit(f"FAIL: CovNonGenRoot.Code shifted from slot {code_slot} in {base_vt} or {leaf_vt}")
+    print("reentrant + covariant-override vtable codegen check OK")
 
     # 3. Build dn2cpp_runtime + upstream bdwgc static libraries
     rt_build = runtime_build.resolve() if runtime_build else (work / "rt-build")

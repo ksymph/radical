@@ -78,6 +78,12 @@ namespace RadicalBridgeTest
     }
 }
 
+namespace UnityEngine.Scripting
+{
+    [AttributeUsage(AttributeTargets.All, Inherited = false)]
+    public sealed class PreserveAttribute : Attribute { }
+}
+
 namespace UnityEngine
 {
     [AttributeUsage(AttributeTargets.Field)]
@@ -565,6 +571,74 @@ namespace RadicalBridgeTest
         public T Value;
     }
 
+    // Re-entrant CompleteMembers vtable regression fixtures (takuma-komatsu/dn2cpp#1384).
+    // Trigger A: generic Base<T> overriding ToString() + virtuals; DerivedA<T> and [Preserve] DerivedB<T>.
+    public class ReentrantBase<T>
+    {
+        public override string ToString() { return "base:" + typeof(T).Name; }
+        public virtual string Value() { return "base-val"; }
+        public virtual string Extra() { return "base-extra"; }
+    }
+
+    public class ReentrantDerivedA<T> : ReentrantBase<T>
+    {
+        public override string Value() { return "derivedA-val"; }
+        public override string Extra() { return "derivedA-extra"; }
+    }
+
+    [UnityEngine.Scripting.Preserve]
+    public class ReentrantDerivedB<T> : ReentrantBase<T>
+    {
+        public override string Value() { return "derivedB-val"; }
+        public override string Extra() { return "derivedB-extra"; }
+    }
+
+    // Trigger B: generic IfaceBase<T> : IReproOp<T> with an explicit interface implementation
+    // (PopulateMethodImpls -> DecodeSignature -> CompletePendingSpecializations) + virtuals.
+    public interface IReproOp<T>
+    {
+        T Run();
+    }
+
+    public abstract class IfaceBase<T> : IReproOp<T>
+    {
+        protected T _result;
+        T IReproOp<T>.Run() { return _result; }
+        public virtual string Execute(T input) { _result = input; return "iface-base-exec"; }
+        public virtual string Destroy() { return "iface-base-destroy"; }
+    }
+
+    public class IfaceDerivedA<T> : IfaceBase<T>
+    {
+        public override string Execute(T input) { _result = input; return "iface-derivedA-exec"; }
+        public override string Destroy() { return "iface-derivedA-destroy"; }
+    }
+
+    [UnityEngine.Scripting.Preserve]
+    public class IfaceDerivedB<T> : IfaceBase<T>
+    {
+        public override string Execute(T input) { _result = input; return "iface-derivedB-exec"; }
+        public override string Destroy() { return "iface-derivedB-destroy"; }
+    }
+
+    // Sibling BuildVtables TopologicalByBase fixture: non-generic leaf declared before its
+    // non-generic ancestor with a closed generic middle class between them.
+    public class TopoNonGenLeaf : TopoGenMid<int>
+    {
+        public override string Tag() { return "topo-leaf"; }
+    }
+
+    public class TopoGenMid<T> : TopoNonGenRoot
+    {
+        public override string Tag() { return "topo-mid"; }
+    }
+
+    public class TopoNonGenRoot
+    {
+        public virtual string Tag() { return "topo-root"; }
+        public virtual int Code() { return 42; }
+    }
+
     public class GameBehaviour : UnityEngine.MonoBehaviour
     {
         public static int FinalizedCount;
@@ -1032,6 +1106,65 @@ namespace RadicalBridgeTest
             catch (ArgumentException) { threw = true; }
             if (!threw) return 84;
 
+            return 0;
+        }
+
+        // Re-entrant CompleteMembers vtable regression probe (triggers both BuildVtableForSpecialization
+        // and PopulateMethodImpls paths while a [Preserve] derived specialization is queued).
+        private static int VerifyReentrantBase<T>(string expectedTypeName, int codeBase)
+        {
+            Type tA = typeof(ReentrantDerivedA<T>);
+            Type tB = typeof(ReentrantDerivedB<T>);
+            ReentrantBase<T> a = new ReentrantDerivedA<T>();
+            if (tA == null || tB == null || a == null) return codeBase + 1;
+            if (a.Value() != "derivedA-val") return codeBase + 2;
+            if (a.Extra() != "derivedA-extra") return codeBase + 3;
+            if (a.ToString() != "base:" + expectedTypeName) return codeBase + 4;
+
+            ReentrantBase<T> b = (ReentrantBase<T>)Activator.CreateInstance(tB);
+            if (b == null) return codeBase + 5;
+            if (b.Value() != "derivedB-val") return codeBase + 6;
+            if (b.Extra() != "derivedB-extra") return codeBase + 7;
+            if (b.ToString() != "base:" + expectedTypeName) return codeBase + 8;
+            if (b.GetHashCode() != b.GetHashCode()) return codeBase + 9;
+            return 0;
+        }
+
+        private static int VerifyReentrantIface<T>(T sampleA, T sampleB, int codeBase)
+        {
+            Type tA = typeof(IfaceDerivedA<T>);
+            Type tB = typeof(IfaceDerivedB<T>);
+            IfaceBase<T> a = new IfaceDerivedA<T>();
+            if (tA == null || tB == null || a == null) return codeBase + 1;
+            if (a.Execute(sampleA) != "iface-derivedA-exec") return codeBase + 2;
+            if (a.Destroy() != "iface-derivedA-destroy") return codeBase + 3;
+            if (!EqualityComparer<T>.Default.Equals(((IReproOp<T>)a).Run(), sampleA)) return codeBase + 4;
+
+            IfaceBase<T> b = (IfaceBase<T>)Activator.CreateInstance(tB);
+            if (b == null) return codeBase + 5;
+            if (b.Execute(sampleB) != "iface-derivedB-exec") return codeBase + 6;
+            if (b.Destroy() != "iface-derivedB-destroy") return codeBase + 7;
+            if (!EqualityComparer<T>.Default.Equals(((IReproOp<T>)b).Run(), sampleB)) return codeBase + 8;
+            string s = b.ToString();
+            if (string.IsNullOrEmpty(s)) return codeBase + 9;
+            if (b.GetHashCode() != b.GetHashCode()) return codeBase + 10;
+            return 0;
+        }
+
+        public static int ReentrantVtableProbe()
+        {
+            int rc = VerifyReentrantBase<int>("Int32", 10);
+            if (rc != 0) return rc;
+            rc = VerifyReentrantBase<string>("String", 30);
+            if (rc != 0) return rc;
+            rc = VerifyReentrantIface<int>(123, 456, 50);
+            if (rc != 0) return rc;
+            rc = VerifyReentrantIface<string>("alpha", "beta", 70);
+            if (rc != 0) return rc;
+
+            TopoNonGenRoot topo = new TopoNonGenLeaf();
+            if (topo.Tag() != "topo-leaf") return 90;
+            if (topo.Code() != 42) return 91;
             return 0;
         }
 
