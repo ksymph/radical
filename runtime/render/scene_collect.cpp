@@ -329,6 +329,15 @@ struct SceneCull {
 };
 
 float SceneCull::distance_of(const Vector3& wp, bool transparent) const {
+    // A custom projection (tk2dCamera/PixelCamera2D and other screen-space cameras) or a custom
+    // world-to-camera matrix defines the actual depth: the transform's position and forward are
+    // placeholders (the pixel cameras sit off-screen). Use the projection-space z so transparent
+    // sorting matches what the camera really draws in front.
+    if (cam->has_custom_projection || cam->has_custom_world_to_camera) {
+        const float w = vp_mat.m[3] * wp.x + vp_mat.m[7] * wp.y + vp_mat.m[11] * wp.z + vp_mat.m[15];
+        const float z = vp_mat.m[2] * wp.x + vp_mat.m[6] * wp.y + vp_mat.m[10] * wp.z + vp_mat.m[14];
+        return w != 0.0f ? z / w : z;
+    }
     if (ortho_z_fwd) return wp.z - cam_pos.z;
     const float dx = wp.x - cam_pos.x, dy = wp.y - cam_pos.y, dz = wp.z - cam_pos.z;
     if (cam->orthographic) return dx * fwd.x + dy * fwd.y + dz * fwd.z;
