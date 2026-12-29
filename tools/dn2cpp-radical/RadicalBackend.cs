@@ -16,6 +16,7 @@ internal sealed class RadicalBackend : IEmitBackend
         "OnPreCull", "OnPreRender", "OnPostRender", "OnRenderImage", "OnWillRenderObject",
         "OnBecameVisible", "OnBecameInvisible",
         "OnApplicationQuit", "OnApplicationPause", "OnApplicationFocus",
+        "OnLevelWasLoaded",
         "OnGUI", "Reset",
         "OnTriggerEnter2D", "OnTriggerStay2D", "OnTriggerExit2D",
         "OnCollisionEnter2D", "OnCollisionStay2D", "OnCollisionExit2D", "OnJointBreak2D",

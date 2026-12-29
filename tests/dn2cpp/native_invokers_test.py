@@ -13,7 +13,8 @@ A method-table row without an invoker makes il2cpp_runtime_invoke raise an Execu
 reads garbage. The test tells these states apart: "ok", "absent" (no row) and "null invoker" (a row with no invoker; for
 a field, no offset).
 
-The fixture is a stub UnityEngine.CoreModule, a stub UnityEngine.TilemapModule and a game assembly. The Tilemap stub
+The fixture is a stub UnityEngine.CoreModule, a stub UnityEngine.TilemapModule, a game and a script library.
+The library isn't a root assembly, so only message discovery keeps its private callbacks. The Tilemap stub
 has the members and attributes of Unity 6000.3's Modules/Tilemap/Managed/TileBase.cs and ITilemap.cs: GetTileDataNoRef,
 GetTileAnimationDataNoRef and SetTilemapInstance are not [RequiredByNativeCode]; GetTileAnimationDataRef,
 ITilemap.CreateInstance and the class-level attributes are. A pipeline that only roots annotated members therefore
@@ -216,6 +217,12 @@ namespace Game {
     public static class Versions {
         public static string Text() { return new System.Version(1, 2).ToString(); }
     }
+}
+"""
+
+SCRIPTS_CS = r"""
+using UnityEngine;
+namespace Game {
     public class Mover : MonoBehaviour {
         public UnityEngine.Events.UnityEvent onHit;  // a serialized engine UnityEvent
         public static int Hits;
@@ -228,6 +235,10 @@ namespace Game {
         void OnRectTransformDimensionsChange() { Hits += 64; }
         void OnDisable() { Hits += 128; }
         void OnDestroy() { Hits += 256; }
+        void OnLevelWasLoaded(int level) { Hits += level; }
+    }
+    public class Listener : MonoBehaviour {
+        void OnLevelWasLoaded() { Mover.Hits++; }
     }
 }
 """
@@ -243,6 +254,8 @@ HOOKS = [
     ("ti_Game_Mover", "OnRectTransformDimensionsChange"),
     ("ti_Game_Mover", "OnDisable"),
     ("ti_Game_Mover", "OnDestroy"),
+    ("ti_Game_Mover", "OnLevelWasLoaded"),
+    ("ti_Game_Listener", "OnLevelWasLoaded"),
     ("ti_UnityEngine_Tilemaps_TileBase", "GetTileDataNoRef"),
     ("ti_UnityEngine_Tilemaps_TileBase", "GetTileAnimationDataNoRef"),
     ("ti_UnityEngine_Tilemaps_TileBase", "GetTileAnimationDataRef"),
@@ -445,14 +458,14 @@ def check(mode, ti, member, state, kind):
 
 
 def transpile_and_check(p, cli, fw_dir, run_dir, dlls):
-    core, tilemap, game, refs = dlls
+    core, tilemap, game, scripts, refs = dlls
     failures = 0
     (run_dir / "preserve.txt").write_text(PRESERVE, encoding="utf-8")
     for mode, trim, preserve in MODES:
         out = run_dir / ("cpp-" + re.sub(r"[^a-z]+", "-", mode).strip("-"))
         out.mkdir()
         cmd = [p.dotnet, "--fx-version", fw_dir.name, cli, game, "-o", out, "--auto-ref", "--no-ildiet",
-               "-r", core, "-r", tilemap, "-r", refs, "--root-assembly", "Game", "--root-assembly", "Refs"]
+               "-r", core, "-r", tilemap, "-r", scripts, "-r", refs, "--root-assembly", "Game", "--root-assembly", "Refs"]
         if trim:
             cmd.append("--trim-reflection")
         if preserve:
@@ -526,11 +539,12 @@ def main():
         work.mkdir(parents=True, exist_ok=True)
         run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=work))
         for name, text in (("UnityEngine.CoreModule.cs", CORE_CS), ("UnityEngine.TilemapModule.cs", TILEMAP_CS),
-                           ("Game.cs", GAME_CS)):
+                           ("Game.cs", GAME_CS), ("Scripts.cs", SCRIPTS_CS)):
             (run_dir / name).write_text(text, encoding="utf-8")
         dlls = []
         for name, refs in (("UnityEngine.CoreModule", []), ("UnityEngine.TilemapModule", ["UnityEngine.CoreModule"]),
-                           ("Game", ["UnityEngine.CoreModule", "UnityEngine.TilemapModule"])):
+                           ("Game", ["UnityEngine.CoreModule", "UnityEngine.TilemapModule"]),
+                           ("Scripts", ["UnityEngine.CoreModule"])):
             out = run_dir / f"{name}.dll"
             run([csc, "-nologo", "-target:library", f"-out:{out}", *[f"-r:{run_dir / r}.dll" for r in refs],
                  run_dir / f"{name}.cs"], f"csc {name}.cs", CSC_TIMEOUT)

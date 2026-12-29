@@ -1,3 +1,4 @@
+using System.Collections;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -7,6 +8,20 @@ namespace RadicalConformance
     public class SceneClockProbe : Probe
     {
         public override int Frames { get { return 8; } }
+
+        // Unity varies the order across GameObjects. Report this receiver from the scene event instead.
+        public static int PersistentCalls;
+
+        IEnumerator OnLevelWasLoaded(int index)
+        {
+            if (Frame < 0) Conf.Line("unexpected startup message");
+            if (index != SceneManager.GetActiveScene().buildIndex) Conf.Line("wrong build index");
+            PersistentCalls++;
+            yield return null;
+            Conf.Line("persistent resumed");
+        }
+
+        void OnLevelWasLoaded() { Conf.Line("persistent no args"); }
 
         protected override void Step()
         {

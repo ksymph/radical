@@ -999,9 +999,12 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
         if (MonoBehaviour* mb = live_mono_behaviour(id)) awake_and_enable(mb);
     }
     if (after_awake) after_awake(rec.handle);
-    // Awake and OnEnable still see the previous level's clock. A Single load resets
-    // timeSinceLevelLoad and shader _Time before activeSceneChanged, even while paused.
-    if (load_mode == 0) state.level_load_time = state.time;
+    // Only subsequent Single loads send the legacy message. Like Awake and OnEnable it sees the
+    // previous clock, before timeSinceLevelLoad and shader _Time reset, even while paused.
+    if (load_mode == 0) {
+        dispatch_on_level_was_loaded(rec.build_index);
+        state.level_load_time = state.time;
+    }
     // A Single load (or an additive load into an empty scene list) made this scene active: reported here, after
     // Awake/OnEnable and before sceneLoaded.
     defer_active.release();
