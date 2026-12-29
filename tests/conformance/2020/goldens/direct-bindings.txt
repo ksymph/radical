@@ -1,0 +1,5 @@
+BEGIN direct-bindings default
+screen origin=f:00000000,f:00000000 full=1
+polygon index=1 count=4 size=4 p0=f:3F800000,f:00000000 p1=f:3F800000,f:40000000 p2=f:40400000,f:40000000 p3=f:40400000,f:00000000
+polygon index=0 count=3 size=3 p0=f:C0400000,f:00000000 p1=f:BF800000,f:3F800000 p2=f:BF800000,f:BF800000
+END

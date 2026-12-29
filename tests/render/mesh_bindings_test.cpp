@@ -157,6 +157,9 @@ void test_mesh(Obj self, Mesh& mesh) {
     auto vertices = test_icall<int32_t (*)(Obj)>("UnityEngine.Mesh::get_vertexCount()");
     auto count = test_icall<int32_t (*)(Obj)>("UnityEngine.Mesh::get_subMeshCount()");
     auto resize = test_icall<void (*)(Obj, int32_t)>("UnityEngine.Mesh::set_subMeshCount(System.Int32)");
+    auto recalc_2019 = test_icall<void (*)(Obj)>("UnityEngine.Mesh::RecalculateBoundsImpl()");
+    auto set_channel_2019 = test_icall<void (*)(Obj, int32_t, int32_t, int32_t, Il2CppArray*, int32_t, int32_t, int32_t)>(
+        "UnityEngine.Mesh::SetArrayForChannelImpl(UnityEngine.Rendering.VertexAttribute,UnityEngine.Rendering.VertexAttributeFormat,System.Int32,System.Array,System.Int32,System.Int32,System.Int32)");
     auto recalc = test_icall<void (*)(Obj, int32_t)>(
         "UnityEngine.Mesh::RecalculateBoundsImpl(UnityEngine.Rendering.MeshUpdateFlags)");
     auto bounds = test_icall<void (*)(Obj, Bounds*)>("UnityEngine.Mesh::get_bounds_Injected(UnityEngine.Bounds&)");
@@ -199,6 +202,15 @@ void test_mesh(Obj self, Mesh& mesh) {
     recalc(self, 0);
     bounds(self, &direct);
     expect(direct.center.x == 2 && direct.extents.z == 4, "explicit recalculation uses the new positions");
+    set_bounds(self, &input);
+    set_channel_2019(self, 0, 0, 3, source.managed(), 3, 1, 2);
+    bounds(self, &direct);
+    expect(vertices(self) == 2 && direct.center.x == 2 && direct.extents.z == 4,
+           "2019 channel slice uses default update flags");
+    set_bounds(self, &input);
+    recalc_2019(self);
+    bounds(self, &direct);
+    expect(direct.center.x == 2 && direct.extents.z == 4, "2019 no-argument recalculation restores mesh bounds");
     uint32_t line[] = {99, 0, 1};
     Array elements{line, 3};
     set_indices(self, 1, 3, 1, elements.managed(), 1, 2, true, 0);

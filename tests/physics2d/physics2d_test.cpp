@@ -5827,6 +5827,7 @@ int main() {
             struct Hit2DArr { uint32_t len; ManagedHit2D data[8]; };
             static Vec2Arr vec2_out{};
             static Hit2DArr hit2d_out{};
+            static struct { uint32_t len; Il2CppObject* data[2]; } collider_out{};
             static int vec2_tag, hit2d_tag;
 
             auto prev_domain = il2cpp::il2cpp_domain_get;
@@ -5871,6 +5872,7 @@ int main() {
             il2cpp::il2cpp_array_length = [](Il2CppArray* a) -> uint32_t { return *reinterpret_cast<uint32_t*>(a); };
             il2cpp::il2cpp_array_data_ptr = [](Il2CppArray* a) -> void* {
                 if (a == reinterpret_cast<Il2CppArray*>(&hit2d_out)) return hit2d_out.data;
+                if (a == reinterpret_cast<Il2CppArray*>(&collider_out)) return collider_out.data;
                 return reinterpret_cast<Vec2Arr*>(a)->data;
             };
 
@@ -5918,10 +5920,63 @@ int main() {
                        hit2d_out.data[0].collider == box_c->instance_id &&
                        hit2d_out.data[1].collider == circ_c->instance_id,
                    "u2020 physics2d: RaycastAll_Internal_Injected returns RaycastHit2D[] directly");
+            auto raycast_array = test::test_icall<int32_t (*)(int32_t*, Vector2*, Vector2*, float, ContactFilter*, Il2CppArray*)>(
+                "UnityEngine.PhysicsScene2D::RaycastArray_Internal_Injected(UnityEngine.PhysicsScene2D&,UnityEngine.Vector2&,UnityEngine.Vector2&,System.Single,UnityEngine.ContactFilter2D&,UnityEngine.RaycastHit2D[])");
+            hit2d_out.len = 1;
+            hit2d_out.data[0] = {};
+            hit2d_out.data[1].collider = -1;
+            expect(raycast_array && raycast_array(&scene2d, &ro, &rd, 20, &cf, hits_arr) == 1 &&
+                       hit2d_out.data[0].collider == box_c->instance_id && near_f(hit2d_out.data[0].distance, 3) &&
+                       hit2d_out.data[1].collider == -1,
+                   "2019 raycast fills only the nearest hit in a one-element managed array");
+            hit2d_out.len = 2;
+            expect(raycast_array && raycast_array(&scene2d, &ro, &rd, 20, &cf, hits_arr) == 2 &&
+                       hit2d_out.data[1].collider == circ_c->instance_id,
+                   "2019 raycast uses the managed RaycastHit2D stride");
             Vector2 miss_o{0.0f, 50.0f};
             auto* miss_arr = raycast_all(&scene2d, &miss_o, &rd, 5.0f, &cf);
             expect(miss_arr == reinterpret_cast<Il2CppArray*>(&hit2d_out) && hit2d_out.len == 0,
                    "u2020 physics2d: RaycastAll miss returns empty RaycastHit2D[]");
+
+            using Size = void (*)(Il2CppObject*, Vector2*);
+            auto set_size = test::test_icall<Size>("UnityEngine.CapsuleCollider2D::set_size_Injected(UnityEngine.Vector2&)");
+            auto get_size = test::test_icall<Size>("UnityEngine.CapsuleCollider2D::get_size_Injected(UnityEngine.Vector2&)");
+            auto set_dir = test::test_icall<void (*)(Il2CppObject*, int32_t)>(
+                "UnityEngine.CapsuleCollider2D::set_direction(UnityEngine.CapsuleDirection2D)");
+            auto get_dir = test::test_icall<int32_t (*)(Il2CppObject*)>("UnityEngine.CapsuleCollider2D::get_direction()");
+            auto point = test::test_icall<bool (*)(Il2CppObject*, Vector2*)>(
+                "UnityEngine.Collider2D::OverlapPoint_Injected(UnityEngine.Vector2&)");
+            auto attached = test::test_icall<Il2CppObject* (*)(Il2CppObject*)>("UnityEngine.Collider2D::get_attachedRigidbody()");
+            auto overlap = test::test_icall<int32_t (*)(Il2CppObject*, ContactFilter*, Il2CppArray*)>(
+                "UnityEngine.PhysicsScene2D::OverlapColliderArray_Internal_Injected(UnityEngine.Collider2D,UnityEngine.ContactFilter2D&,UnityEngine.Collider2D[])");
+            const bool found = set_size && get_size && set_dir && get_dir && point && attached && overlap;
+            expect(found, "2019 collider bindings registered");
+            if (found) {
+                auto* go = make_go("capsule", {5, 0, 0});
+                auto* capsule = new Collider2D(ClassID::CapsuleCollider2D);
+                go->add_component(capsule);
+                auto* rb = add_body(go, 1);
+                auto* self = reinterpret_cast<Il2CppObject*>(&capsule);
+                auto* body_self = reinterpret_cast<Il2CppObject*>(&rb);
+                managed::bind_wrapper(rb, body_self);
+                managed::bind_wrapper(box_c, box_self);
+                Vector2 size{3, 1}, actual{}, center{5, 0};
+                set_size(self, &size);
+                set_dir(self, 1);
+                get_size(self, &actual);
+                expect(actual.x == 3 && actual.y == 1 && get_dir(self) == 1 && point(self, &center) && !point(self, &ro),
+                       "2019 capsule dimensions, direction and point query use the managed receiver");
+                expect(attached(self) == body_self && !attached(box_self), "attachedRigidbody returns a wrapper or null");
+                collider_out.len = 1;
+                auto* results = reinterpret_cast<Il2CppArray*>(&collider_out);
+                expect(overlap(self, &cf, results) == 1 && collider_out.data[0] == box_self,
+                       "2019 overlap writes the other collider wrapper");
+                ContactFilter exclude{};
+                exclude.use_layer_mask = true;
+                exclude.layer_mask = 0;
+                expect(overlap(self, &exclude, results) == 0, "2019 overlap honors the contact filter");
+                destroy(go);
+            }
 
             // PolygonCollider2D set_points / get_points / SetPath_Internal / GetPath_Internal / get_pathCount.
             GameObject* poly_go = make_go("u2020_poly", {0.0f, 20.0f, 0.0f});
