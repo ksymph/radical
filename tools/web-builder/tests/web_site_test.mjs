@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
 const web = process.argv[2];
-const { browserWorkerCount, unpackLlvm } = await import(web + 'browser_compile.js');
+const { browserCompileLimits, browserWorkerCount, unpackLlvm } = await import(web + 'browser_compile.js');
 const { sha256Hex, attachCoordinatorWorker } = await import(web + 'py_runtime.js');
 const { verifyInstall } = await import(web + 'verify.js');
 const { buildVpk, writePackage } = await import(web + 'package.js');
@@ -9,6 +9,11 @@ const { encodeBlocks } = await import(web + 'dxt.js');
 
 const big = { hardwareConcurrency: 24, deviceMemory: 8 };
 assert.equal(browserWorkerCount(big), 8);
+const mockBytes = mib => ({ byteLength: mib << 20 });
+assert.deepEqual(browserCompileLimits(mockBytes(12), [mockBytes(1)], big), { workerCount: 8 });
+assert.deepEqual(browserCompileLimits(mockBytes(72), [mockBytes(1)], big), { workerCount: 2, compileTimeoutMs: 900000 });
+assert.deepEqual(browserCompileLimits(mockBytes(12), [mockBytes(1), mockBytes(45)], big), { workerCount: 2, compileTimeoutMs: 900000 });
+assert.equal(browserCompileLimits(mockBytes(72), [], { ...big, deviceMemory: 2 }).workerCount, 1);
 assert.equal(browserWorkerCount({ hardwareConcurrency: 24, deviceMemory: 0 }), 4);
 assert.equal(browserWorkerCount({ hardwareConcurrency: 10, deviceMemory: 8 }), 5);
 assert.equal(browserWorkerCount({ hardwareConcurrency: 16, deviceMemory: 2 }), 1);
