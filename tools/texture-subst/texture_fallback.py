@@ -2,7 +2,7 @@
 
 The BC1 and BC3 encoders follow etcpak 0.9.15's scalar ProcessRGB and ProcessAlpha.
 A port may supply a browser block encoder through the optional dxt argument.
-The Unity Crunch decoder returns the first mip's DXT1 or DXT5 blocks, following
+The Unity Crunch decoder returns the first mip's DXT1, DXT5 or DXT5A blocks, following
 runtime/render/crunch.cpp. Ports register their own module replacements.
 """
 
@@ -25,14 +25,14 @@ _SHIFT3 = (3 * np.arange(16, dtype=np.uint64))
 
 def _rgba_bytes(data, width, height):
     """Share the original buffer with the encoder unless the input is strided."""
-    if width % 4 or height % 4:
-        raise ValueError("width or height not multiple of 4")
+    if width <= 0 or height <= 0 or width % 4 or height % 4:
+        raise ValueError("width and height must be positive multiples of 4")
     view = memoryview(data)
     if view.nbytes != width * height * 4:
         raise ValueError(f"{view.nbytes} bytes for {width}x{height} RGBA")
     if not view.c_contiguous:
         view = memoryview(np.ascontiguousarray(data))
-    return view.cast("B")
+    return view if view.ndim == 1 and view.format == "B" else view.cast("B")
 
 
 def _blocks(view, width, height):
@@ -312,7 +312,7 @@ def _palette(data, ofs, size, num, kind):
 
 
 def unpack_unity_crunch(data):
-    """texture2ddecoder.unpack_unity_crunch: a Unity crunch blob (2017.3 on) to its first level's DXT1 or DXT5 blocks
+    """texture2ddecoder.unpack_unity_crunch: a Unity crunch blob (2017.3 on) to its first level's DXT1, DXT5 or DXT5A blocks
     (crunch.cpp decode(), level 0 only)."""
     data = bytes(data)
     size = len(data)
@@ -365,6 +365,9 @@ def unpack_unity_crunch(data):
     if lofs < header_size or lofs >= size or lend > size or lend <= lofs:
         raise CrunchError("bad level range")
     block_bytes = 16 if (has_color and has_alpha) else 8
+    # Match crunch.cpp. Each block needs at least one selector bit.
+    if bw * bh > (lend - lofs) * 8 or bw * bh * block_bytes > 384 << 20:
+        raise CrunchError("invalid level size")
     out = bytearray(bw * bh * block_bytes)
     br = _Bits(data, lofs, lend - lofs)
     prev_ce, cur_ce = [0] * bw, [0] * bw

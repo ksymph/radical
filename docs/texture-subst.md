@@ -4,7 +4,7 @@ Whole-texture substitution (`texture_subst: 3` in `tools/api.json`) lets a port 
 
 ## Portable codecs
 
-For builds without native texture extensions, stage `tools/texture-subst/texture_fallback.py` alongside `subst.py`. The module provides NumPy BC1 and BC3 encoders and a first-mip Unity Crunch decoder for DXT1 and DXT5. Both encoders accept RGBA buffers, including strided views. A port can pass its browser encoder as `dxt=` and register the adapters its asset loader imports. Importing the shared module leaves native extensions alone.
+For builds without native texture extensions, stage `tools/texture-subst/texture_fallback.py` alongside `subst.py`. The module provides NumPy BC1 and BC3 encoders and a first-mip Unity Crunch decoder for DXT1, DXT5 and DXT5A. Both encoders accept RGBA buffers, including strided views. A port can pass its browser encoder as `dxt=` and register the adapters its asset loader imports. Importing the shared module leaves native extensions alone.
 
 ## Pack format & layouts
 
