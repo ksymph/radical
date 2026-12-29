@@ -7426,6 +7426,17 @@ int main() {
         legacy->evaluate(0.5f);
         expect(!s->enabled && g_event_log == std::vector<std::string>{"middle", "end"},
                "legacy Once overshoot dispatches the endpoint exactly once");
+        expect(near(child->transform()->local_position.x, 6), "legacy Once overshoot leaves the last key sampled");
+        legacy->play(s, 0);
+        s->speed = -1;
+        s->time = 0.25;
+        s->weight = 0;
+        legacy->evaluate(0);
+        expect(near(child->transform()->local_position.x, 6), "zero weight does not sample during playback");
+        legacy->evaluate(0.5f);
+        expect(!s->enabled && near(child->transform()->local_position.x, 0),
+               "legacy Once reverse overshoot samples the first key even at zero weight");
+        s->speed = 1;
         s->wrap_mode = 4;
         legacy->play(s, 0);
         legacy->evaluate(0);
