@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -503,6 +504,62 @@ class PcDn2CppPackageAndLink(unittest.TestCase):
             self.assertEqual((p.linked / "Game.dll").read_bytes(), b"repaired-Game")
             self.assertEqual(sorted(f.name for f in p.linked.glob("*.dll")),
                              ["Game.dll", "UnityEngine.CoreModule.dll"])
+
+    def test_pc_reuses_only_matching_generated_sources(self):
+        with mock.patch.object(build, "WORK", self.dir):
+            out = self.dir / "out"
+            out.mkdir()
+            cpp = out / "cpp"
+            generated = cpp / "generated.cpp"
+            p = SimpleNamespace(source_package=False, dn2cpp_source={"pinned": True}, arch_dir=self.dir,
+                                il2cpp_out=out, linked=self.dir / "linked", dn2cpp_cli=self.dir / "bin/gen.dll",
+                                persistent_calls={"path": self.dir / "calls"}, engine_classes={"path": self.dir / "ids"})
+            fw = self.dir / "fw"
+            preserve = [{"path": self.dir / "preserve"}]
+            inputs = [p.linked / "game.dll", p.dn2cpp_cli, fw / "core.dll", p.persistent_calls["path"],
+                      p.engine_classes["path"], preserve[0]["path"]]
+            for path in inputs:
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(b"input")
+            cmd = ["dotnet", "gen.dll"]
+            env = {}
+
+            def generate(*args, **kwargs):
+                self.assertEqual(list(cpp.iterdir()), [])
+                generated.write_bytes(b"ok")
+
+            def translate(expected):
+                with mock.patch.object(build, "run", side_effect=generate) as run:
+                    build._generate_cpp(p, cmd, env, fw, preserve)
+                self.assertEqual(run.call_count, expected)
+                self.assertEqual(generated.read_bytes(), b"ok")
+
+            translate(1)
+            (cpp / "generated.h.gch").touch()
+            translate(0)
+            self.assertFalse((cpp / "generated.h.gch").exists())
+            for path in [*inputs, generated, cpp / "generated-extra.cpp", out / "cpp.sha256"]:
+                with self.subTest(path=path.name):
+                    path.write_bytes(b"other")
+                    translate(1)
+                    translate(0)
+            generated.unlink()
+            translate(1)
+            cmd.append("--trim-reflection")
+            translate(1)
+            env["RADICAL_DN2CPP_INVOKERS_PER_UNIT"] = "1024"
+            translate(1)
+            env["DN2CPP_TIME"] = "1"
+            translate(1)
+            translate(1)
+            env.clear()
+            p.source_package = True
+            translate(1)
+            translate(1)
+            p.source_package = False
+            p.dn2cpp_source["pinned"] = False
+            translate(1)
+            translate(1)
 
     def test_repeatable_preserve_list_provenance_keeps_duplicate_basenames(self):
         work = self.dir / "work-preserve"
