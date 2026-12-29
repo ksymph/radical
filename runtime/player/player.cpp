@@ -23,6 +23,7 @@
 #include "animation/legacy.h"
 #include "animation/data.h"
 #include "animation/timeline.h"
+#include "assets/asset_bundle.h"
 #include "assets/assets.h"
 #include "assets/managed_fields.h"
 #include "assets/scene.h"
@@ -3998,6 +3999,7 @@ void retire(Object* o) {
     if (!o || o->destroyed) return;
     assets::forget_object(o);
     retire_object(o);
+    assets::note_possible_retired_bundle_release();
 }
 
 // OnDisable then OnDestroy for one script, stopping its coroutines and invokes first. OnDestroy is
@@ -4012,8 +4014,8 @@ void disable_and_destroy_script(MonoBehaviour* mb) {
 
 }  // namespace
 
-void destroy_immediate(Object* obj) {
-    if (!obj || obj->persistent_asset || obj->destroying || obj->destroyed) return;
+void destroy_immediate(Object* obj, bool allow_destroying_assets) {
+    if (!obj || (!allow_destroying_assets && obj->persistent_asset) || obj->destroying || obj->destroyed) return;
     // Its colliders leave the world first, and their contacts' Exits reach the scripts on both sides before anything
     // is disabled (Unity, conformance probe physics2d-exit). A handler may destroy it meanwhile.
     if (obj->class_id == ClassID::GameObject || class_is_collider2d_base(obj->class_id)) {
@@ -4080,6 +4082,7 @@ void destroy_immediate(Object* obj) {
         // Retire components and GameObjects bottom-up.
         render::RenderForgetBatch render_forget_batch(tree_ids.size() > 1);
         AnimationForgetBatch anim_forget_batch(tree_ids.size() > 1);
+        assets::RetiredBundleReclaimBatch bundle_reclaim_batch(tree_ids.size() > 1);
         std::vector<Object*> to_forget;
         if (tree_ids.size() > 1) to_forget.reserve(tree_ids.size() * 4);
         for (auto it = tree_ids.rbegin(); it != tree_ids.rend(); ++it) {
@@ -4705,6 +4708,11 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
             [](Object* obj, void* ctx) { static_cast<std::vector<Object*>*>(ctx)->push_back(obj); }, &queued_objs);
         for (Object* q : queued_objs) mark_alive(q);
     }
+    {
+        std::vector<Object*> async_roots;
+        collect_async_op_roots(async_roots);
+        for (Object* r : async_roots) mark_alive(r);
+    }
 
     assets::ManagedRefScanSession ref_scan_session;
     auto drain_work = [&]() {
@@ -4832,6 +4840,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
         render::RenderForgetBatch render_forget_batch(batch_forget);
         AnimationForgetBatch anim_forget_batch(batch_forget);
         audio::ClipForgetBatch audio_forget_batch(batch_forget);
+        assets::RetiredBundleReclaimBatch bundle_reclaim_batch(true);
         for (Object* o : dead) {
             if (o->destroying || o->destroyed) continue;
             stats.unloaded++;
@@ -4868,6 +4877,7 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
             }
             retire_object(o);
         }
+        assets::note_possible_retired_bundle_release();
         }  // forget batches: one sweep across renderers/UI/materials/animators/audio for all retired assets
         if (managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
     }
@@ -4884,6 +4894,48 @@ UnloadUnusedAssetsStats unload_unused_assets(const char* where) {
          stats.animation_clips, stats.audio_clips, stats.prefabs, stats.other, stats.kept, ms,
          stats.gc_probed ? " [gc]" : "", all.size(), t_classify, t_mark, t_probe, t_retire);
     return stats;
+}
+
+void retire_assets_batch(std::vector<Object*> doomed) {
+    if (doomed.empty()) return;
+    std::unordered_set<Object*> seen;
+    seen.reserve(doomed.size());
+    std::vector<Object*> clean;
+    clean.reserve(doomed.size());
+    auto add = [&](Object* o) {
+        if (o && !o->destroying && !o->destroyed && seen.insert(o).second) clean.push_back(o);
+    };
+    for (Object* o : doomed) {
+        if (!o || o->destroying || o->destroyed) continue;
+        if (o->class_id == ClassID::GameObject) {
+            std::vector<GameObject*> tree;
+            collect_hierarchy(static_cast<GameObject*>(o), tree);
+            for (GameObject* g : tree) {
+                add(g);
+                if (g) {
+                    for (Component* c : g->components) add(c);
+                }
+            }
+        } else {
+            add(o);
+        }
+    }
+    if (clean.empty()) return;
+    std::stable_sort(clean.begin(), clean.end(),
+                     [](const Object* a, const Object* b) { return unload_retire_tier(a) < unload_retire_tier(b); });
+    assets::forget_objects_batch(clean);
+    {
+        const bool batch = clean.size() > 1;
+        render::RenderForgetBatch render_forget_batch(batch);
+        AnimationForgetBatch anim_forget_batch(batch);
+        audio::ClipForgetBatch audio_forget_batch(batch);
+        assets::RetiredBundleReclaimBatch bundle_reclaim_batch(true);
+        for (Object* o : clean) {
+            if (!o->destroying && !o->destroyed) retire_object(o);
+        }
+        assets::note_possible_retired_bundle_release();
+    }
+    if (managed::dispatch_depth() == 0) flush_graveyard_and_prune_ticks();
 }
 
 namespace {

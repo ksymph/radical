@@ -13,6 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "assets/asset_bundle.h"
 #include "assets/assets.h"
 #include "assets/scene.h"
 #ifdef RADICAL_NAVMESH
@@ -38,6 +39,7 @@
 #include "scripting/icalls.h"
 #include "scripting/il2cpp_api.h"
 #include "scripting/managed.h"
+#include "serialize/asset_db.h"
 #include "serialize/bundle.h"
 #include "core/mutex.h"
 
@@ -68,11 +70,33 @@ struct AsyncOpState {
     SceneOpKind kind = SceneOpKind::None;
     bool reached_head = false;        // has been the head of the queue for a frame (a load is at 0.9)
     std::string scene_name_or_path;
+    std::string scene_path;
+    std::string scene_file_name;
     int32_t scene_build_index = -1;
     int32_t scene_load_mode = 0;
-    int32_t scene_handle = 0;  // Unload: the scene
+    int32_t scene_bundle_instance_id = 0;
+    std::weak_ptr<serialize::Bundle> scene_bundle_ref;
+    int32_t scene_handle = 0;          // Unload: the scene
+    int32_t pending_scene_handle = 0;  // Load: pre-registered pending Scene handle
     bool must_complete_next_frame = false;
+    std::shared_ptr<void> payload;
+    // Instance IDs of native Objects retained while this AsyncOperation exists (keeps pending & completed
+    // AssetBundleRequest / ResourceRequest results alive across UnloadUnusedAssets until finalized).
+    std::vector<int32_t> retained_object_ids;
 };
+
+AsyncOpCompletedObserver g_async_op_completed_observer = nullptr;
+
+struct ResolvedSceneTarget {
+    int32_t build_index = -1;
+    std::string scene_path;
+    std::string file_name;
+    int32_t bundle_instance_id = 0;
+    std::weak_ptr<serialize::Bundle> bundle_ref;
+    bool valid() const { return build_index >= 0 || !file_name.empty(); }
+};
+
+int32_t load_resolved_scene(const ResolvedSceneTarget& target, int32_t load_mode, int32_t pending_handle);
 
 platform::Mutex g_async_ops_mutex;
 intptr_t g_next_async_op_id = 1;
@@ -100,6 +124,7 @@ void drain_async_op_handles() {
 
 
 void fire_async_op_completed(const std::shared_ptr<AsyncOpState>& op) {
+    if (g_async_op_completed_observer && op) g_async_op_completed_observer(op->id);
     void* weak_h = nullptr;
     void* strong_h = nullptr;
     {
@@ -155,43 +180,70 @@ void finish_scene_op(const std::shared_ptr<AsyncOpState>& op, const std::string&
 
 void tick_async_scene_ops(const std::string& where, bool startup) {
     drain_async_op_handles();
-    if (g_pending_scene_ops.empty()) return;
-    // Only operations requested before this tick run now: ones queued by the Awake/sceneLoaded of a
-    // load below wait for the next frame. A mustCompleteNextFrame operation forces itself and every
-    // operation before it through, past allowSceneActivation.
-    const size_t requested = g_pending_scene_ops.size();
+    // Snapshot the exact pending operations present at the start of this tick by identity (not queue
+    // length): if a callback synchronously completes another queued op via async_op_complete_now() or
+    // enqueues new ops, already-completed ops are skipped and newly enqueued ops always wait for the
+    // next frame. A mustCompleteNextFrame operation forces itself and every earlier op in this snapshot
+    // through, past allowSceneActivation.
+    std::vector<std::shared_ptr<AsyncOpState>> batch;
     size_t forced = 0;
     {
         std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
-        for (size_t i = 0; i < requested; i++)
-            if (g_pending_scene_ops[i]->must_complete_next_frame) forced = i + 1;
+        if (g_pending_scene_ops.empty()) return;
+        batch.assign(g_pending_scene_ops.begin(), g_pending_scene_ops.end());
+        for (size_t i = 0; i < batch.size(); ++i)
+            if (batch[i]->must_complete_next_frame) forced = i + 1;
     }
-    for (size_t processed = 0; processed < requested && !g_pending_scene_ops.empty(); processed++) {
-        std::shared_ptr<AsyncOpState> op = g_pending_scene_ops.front();
-        // At boot, only the initial run of resource requests is eligible. Do not activate
-        // a queued scene early or let requests behind it skip the queue.
-        if (startup && op->kind != SceneOpKind::Resource) break;
-        const bool force = processed < forced;
-        SceneOpKind kind;
-        std::string name_or_path;
-        int32_t build_index, load_mode, handle;
+    for (size_t i = 0; i < batch.size(); ++i) {
+        const std::shared_ptr<AsyncOpState>& op = batch[i];
+        const bool force = i < forced;
+        SceneOpKind kind = SceneOpKind::None;
+        ResolvedSceneTarget target;
+        int32_t load_mode = 0, handle = 0, pending_handle = 0;
+        bool already_handled = false;
+        bool should_break = false;
         {
             std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
-            if (op->kind == SceneOpKind::Load && !force) {
-                if (!op->reached_head) {
-                    op->reached_head = true;
-                    op->progress = 0.9f;
+            if (op->done || g_pending_scene_ops.empty()) {
+                already_handled = true;
+            } else {
+                auto pit = std::find_if(g_pending_scene_ops.begin(), g_pending_scene_ops.end(),
+                                        [&](const std::shared_ptr<AsyncOpState>& q) { return q.get() == op.get(); });
+                if (pit == g_pending_scene_ops.end()) {
+                    already_handled = true;
+                } else if (pit != g_pending_scene_ops.begin()) {
+                    // Earlier operation still blocks the head of the queue.
+                    should_break = true;
+                } else if (startup && op->kind != SceneOpKind::Resource) {
+                    // At boot, only the initial run of resource requests is eligible. Do not activate
+                    // a queued scene early or let requests behind it skip the queue.
+                    should_break = true;
+                } else if (op->kind == SceneOpKind::Load && !force) {
+                    if (!op->reached_head) {
+                        op->reached_head = true;
+                        op->progress = 0.9f;
+                    }
+                    if (!op->allow_scene_activation) {
+                        should_break = true;  // held at 0.9: blocks every later operation
+                    }
                 }
-                if (!op->allow_scene_activation) break;  // held at 0.9: blocks every later operation
+                if (!already_handled && !should_break) {
+                    kind = op->kind;
+                    target.build_index = op->scene_build_index;
+                    target.scene_path = op->scene_path;
+                    target.file_name = op->scene_file_name;
+                    target.bundle_instance_id = op->scene_bundle_instance_id;
+                    target.bundle_ref = op->scene_bundle_ref;
+                    load_mode = op->scene_load_mode;
+                    handle = op->scene_handle;
+                    pending_handle = op->pending_scene_handle;
+                    g_pending_scene_ops.pop_front();
+                }
             }
-            kind = op->kind;
-            name_or_path = op->scene_name_or_path;
-            build_index = op->scene_build_index;
-            load_mode = op->scene_load_mode;
-            handle = op->scene_handle;
         }
-        g_pending_scene_ops.pop_front();
-        if (kind == SceneOpKind::Load) load_scene_runtime(name_or_path, build_index, load_mode);
+        if (already_handled) continue;
+        if (should_break) break;
+        if (kind == SceneOpKind::Load) load_resolved_scene(target, load_mode, pending_handle);
         else if (kind == SceneOpKind::Unload) unload_scene_runtime(handle);
         {
             std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
@@ -200,6 +252,29 @@ void tick_async_scene_ops(const std::string& where, bool startup) {
         }
         finish_scene_op(op, where);
     }
+}
+
+void collect_async_op_roots(std::vector<Object*>& out) {
+    std::vector<int32_t> ids;
+    {
+        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
+        for (const auto& [op_id, op] : g_async_ops) {
+            (void)op_id;
+            if (!op || op->retained_object_ids.empty()) continue;
+            ids.insert(ids.end(), op->retained_object_ids.begin(), op->retained_object_ids.end());
+        }
+    }
+    for (int32_t id : ids) {
+        if (Object* o = find_object(id)) out.push_back(o);
+    }
+}
+
+void tick_async_scene_ops_for_test(const std::string& where, bool startup) {
+    tick_async_scene_ops(where, startup);
+}
+
+void set_async_op_completed_observer_for_test(AsyncOpCompletedObserver observer) {
+    g_async_op_completed_observer = observer;
 }
 
 namespace {
@@ -251,7 +326,7 @@ void fire_active_scene_changed_event(int32_t prev_handle, int32_t next_handle);
 bool scene_is_loaded(int32_t handle) {
     if (handle <= 0 || g_unloading_scenes.count(handle)) return false;
     for (const SceneRecord& s : g_scenes)
-        if (s.handle == handle) return true;
+        if (s.handle == handle && s.loaded) return true;
     return false;
 }
 
@@ -331,6 +406,34 @@ int32_t resolve_build_index(const std::string& name_or_path, int32_t build_index
         if (no_ext.size() > 7 && no_ext.compare(0, 7, "assets/") == 0 && no_ext.substr(7) == want) return int32_t(i);
     }
     return -1;
+}
+
+ResolvedSceneTarget resolve_scene_target(const std::string& name_or_path, int32_t build_index) {
+    ResolvedSceneTarget out;
+    const int32_t idx = resolve_build_index(name_or_path, build_index);
+    if (idx >= 0) {
+        out.build_index = idx;
+        out.file_name = "level" + std::to_string(idx);
+        if (assets::is_open() && size_t(idx) < assets::settings().scenes.size())
+            out.scene_path = assets::settings().scenes[size_t(idx)];
+        else
+            out.scene_path = name_or_path;
+        return out;
+    }
+    if (!name_or_path.empty()) {
+        assets::StreamedSceneMatch match;
+        if (assets::find_streamed_scene(name_or_path, match)) {
+            out.build_index = -1;
+            out.scene_path = std::move(match.scene_path);
+            out.file_name = std::move(match.file_name);
+            if (match.bundle) {
+                out.bundle_instance_id = match.bundle->instance_id;
+                out.bundle_ref = match.bundle->bundle();
+            }
+            return out;
+        }
+    }
+    return out;
 }
 
 SceneLoadedObserver g_scene_loaded_observer = nullptr;
@@ -419,6 +522,25 @@ void dont_destroy_on_load(Object* obj) {
 }
 
 int32_t scene_count() { return int32_t(g_scenes.size()); }
+
+int32_t loaded_scene_count() {
+    int32_t n = 0;
+    for (const SceneRecord& s : g_scenes)
+        if (s.loaded) n++;
+    return n;
+}
+
+bool can_streamed_level_be_loaded(const std::string& name_or_path) {
+    return resolve_scene_target(name_or_path, -1).valid();
+}
+
+bool can_streamed_level_be_loaded(int32_t build_index) {
+    return resolve_build_index(std::string(), build_index) >= 0;
+}
+
+int32_t build_index_by_scene_path(const std::string& name_or_path) {
+    return resolve_build_index(name_or_path, -1);
+}
 
 int32_t active_scene_handle() { return g_active_scene_handle; }
 
@@ -566,7 +688,7 @@ bool unload_scene_runtime(int32_t handle) {
     static profile::Counter* const c_unload = profile::counter("scene: unload");
     profile::Scope prof_unload(c_unload);
     auto it = std::find_if(g_scenes.begin(), g_scenes.end(), [&](const SceneRecord& s) { return s.handle == handle; });
-    if (it == g_scenes.end()) return false;
+    if (it == g_scenes.end() || !it->loaded) return false;
     // Re-entrant unload of the same scene (from its OnDisable/OnDestroy) is a no-op: one sceneUnloaded.
     if (!g_unloading_scenes.insert(handle).second) return false;
     SceneOpScope scope;
@@ -748,17 +870,25 @@ bool merge_scenes(int32_t source, int32_t destination) {
 }
 
 int32_t scene_handle_by_name_or_index(const std::string& name_or_path, int32_t build_index) {
-    int32_t h = 0;
-    if (build_index >= 0) h = scene_by_build_index(build_index);
-    if (!h && !name_or_path.empty()) {
-        h = scene_by_name(name_or_path);
-        if (!h) h = scene_by_path(name_or_path);
-        if (!h) {
-            int32_t idx = resolve_build_index(name_or_path, -1);
-            if (idx >= 0) h = scene_by_build_index(idx);
+    // Only match loaded scenes (never pending LoadSceneAsync records) so UnloadScene / UnloadSceneAsync
+    // by name, path, or build index reject pending scenes consistently with Unity.
+    if (build_index >= 0) {
+        for (const SceneRecord& s : g_scenes)
+            if (s.loaded && s.build_index == build_index) return s.handle;
+    }
+    if (!name_or_path.empty()) {
+        const std::string want = to_lower_ascii(name_or_path);
+        for (const SceneRecord& s : g_scenes)
+            if (s.loaded && to_lower_ascii(s.name) == want) return s.handle;
+        for (const SceneRecord& s : g_scenes)
+            if (s.loaded && to_lower_ascii(s.path) == want) return s.handle;
+        const int32_t idx = resolve_build_index(name_or_path, -1);
+        if (idx >= 0) {
+            for (const SceneRecord& s : g_scenes)
+                if (s.loaded && s.build_index == idx) return s.handle;
         }
     }
-    return h;
+    return 0;
 }
 
 bool g_post_start_shader_warmup = false;
@@ -887,29 +1017,38 @@ size_t run_post_start_prewarm_for_test() { return flush_post_start_prewarms(); }
 
 namespace {
 
-// A scene load once its build index is known: the Single unload, the scene's objects (`fill`: assets::load_scene, or
-// an empty scene for tests), Awake/OnEnable (then `after_awake`, tests only), activeSceneChanged, sceneLoaded.
+// A scene load once its build index (or streamed-scene AssetBundle file) is known: the Single unload, the scene's
+// objects (`fill`: assets::load_scene_file, or an empty scene for tests), Awake/OnEnable (then `after_awake`, tests
+// only), activeSceneChanged, sceneLoaded. When `pending_handle > 0`, promotes the pre-registered pending SceneRecord
+// in place so callers that captured the handle via GetSceneAt(sceneCount - 1) observe it transition to loaded.
 int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t load_mode,
                        const std::function<bool(assets::LoadedScene&)>& fill,
-                       const std::function<void(int32_t)>& after_awake) {
+                       const std::function<void(int32_t)>& after_awake, int32_t pending_handle = 0) {
     SceneOpScope scope;
     DeferActiveSceneChanged defer_active(load_mode == 0);
     bool unloaded_single_scenes = false;
     bool same_single_scene = false;
     if (load_mode == 0) {
-        // LoadSceneMode.Single: unload all currently loaded scenes (DontDestroyOnLoad objects have handle -1).
+        // LoadSceneMode.Single: unload all currently loaded scenes (DontDestroyOnLoad objects have handle -1;
+        // never unload the pending SceneRecord for this load itself).
         std::vector<int32_t> to_unload;
         to_unload.reserve(g_scenes.size());
-        if (g_scenes.size() == 1) {
-            const SceneRecord& prev = g_scenes[0];
+        size_t loaded_count = 0;
+        const SceneRecord* single_prev = nullptr;
+        for (const SceneRecord& s : g_scenes) {
+            if (!s.loaded || s.handle == pending_handle) continue;
+            loaded_count++;
+            single_prev = &s;
+            to_unload.push_back(s.handle);
+        }
+        if (loaded_count == 1 && single_prev) {
             if (idx >= 0) {
-                same_single_scene = (prev.build_index == idx);
+                same_single_scene = (single_prev->build_index == idx);
             } else if (!name_or_path.empty()) {
-                same_single_scene = (to_lower_ascii(prev.path) == to_lower_ascii(name_or_path) ||
-                                     to_lower_ascii(prev.name) == to_lower_ascii(scene_name_from_path(name_or_path)));
+                same_single_scene = (to_lower_ascii(single_prev->path) == to_lower_ascii(name_or_path) ||
+                                     to_lower_ascii(single_prev->name) == to_lower_ascii(scene_name_from_path(name_or_path)));
             }
         }
-        for (const SceneRecord& s : g_scenes) to_unload.push_back(s.handle);
         for (int32_t h : to_unload) unload_scene_runtime(h);
         if (skip_trivial_single_unload_enabled()) {
             constexpr size_t kHeavyAssetThresholdBytes = size_t(4) << 20;
@@ -959,6 +1098,8 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     }
     if (idx >= 0 && assets::is_open() && size_t(idx) < assets::settings().scenes.size())
         first_use::scene_load_begin(scene_name_from_path(assets::settings().scenes[size_t(idx)]));
+    else if (!name_or_path.empty())
+        first_use::scene_load_begin(scene_name_from_path(name_or_path));
     // Keep Bundle's decompressed block cache boosted through the entire scene-load frame (load_scene,
     // Awake/OnEnable, Resources.LoadAll, shader warmup, and texture prewarm), then restore steady-state
     // budget at frame end in stats.cpp.
@@ -966,17 +1107,33 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     assets::LoadedScene loaded;
     if (!fill(loaded)) {
         RERROR("scene", "LoadScene(%d '%s'): assets::load_scene failed", idx, name_or_path.c_str());
+        if (pending_handle > 0) {
+            g_scenes.erase(std::remove_if(g_scenes.begin(), g_scenes.end(),
+                                          [pending_handle](const SceneRecord& s) { return s.handle == pending_handle; }),
+                           g_scenes.end());
+        }
         if (unloaded_single_scenes && same_single_scene) unload_unused_assets("LoadScene(Single)");
         return 0;
     }
     first_use::scene_objects_loaded();
     SceneRecord rec;
-    rec.handle = ++g_next_scene_handle;
+    rec.handle = pending_handle > 0 ? pending_handle : ++g_next_scene_handle;
     rec.build_index = idx;
     rec.path = loaded.path;
     rec.name = scene_name_from_path(loaded.path);
     rec.loaded = true;
-    g_scenes.push_back(rec);
+    rec.loading = false;
+    bool updated_pending = false;
+    if (pending_handle > 0) {
+        for (SceneRecord& s : g_scenes) {
+            if (s.handle == pending_handle) {
+                s = rec;
+                updated_pending = true;
+                break;
+            }
+        }
+    }
+    if (!updated_pending) g_scenes.push_back(rec);
     for (GameObject* go : loaded.game_objects) go->scene_handle = rec.handle;
     record_scene_standalone(rec.handle, loaded.standalone_objects, loaded.game_objects);
 #ifdef RADICAL_NAVMESH
@@ -1019,19 +1176,72 @@ int32_t run_scene_load(int32_t idx, const std::string& name_or_path, int32_t loa
     return rec.handle;
 }
 
-}  // namespace
+int32_t load_resolved_scene(const ResolvedSceneTarget& target, int32_t load_mode, int32_t pending_handle) {
+    auto discard_pending = [&]() {
+        if (pending_handle > 0) {
+            g_scenes.erase(std::remove_if(g_scenes.begin(), g_scenes.end(),
+                                          [pending_handle](const SceneRecord& s) { return s.handle == pending_handle; }),
+                           g_scenes.end());
+        }
+    };
 
-int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index, int32_t load_mode) {
-    int32_t idx = resolve_build_index(name_or_path, build_index);
-    if (idx < 0) {
-        RWARN("scene", "LoadScene('%s', %d): scene not found in BuildSettings", name_or_path.c_str(), build_index);
+    // Resolves the exact SerializedFile pinned to the originating AssetBundle instance AND
+    // serialize::Bundle generation (or BuildSettings level file). Called both before run_scene_load()
+    // (so an already-unloaded bundle fails before destroying outgoing Single-mode scenes) AND again
+    // inside fill() AFTER outgoing scenes unload (so a reentrant OnDestroy / sceneUnloaded callback
+    // calling AssetBundle.Unload(true) on the incoming bundle can never cause a UAF).
+    auto resolve_exact_file = [&]() -> serialize::SerializedFile* {
+        if (target.bundle_instance_id != 0) {
+            auto* ab = fast_object_cast<AssetBundle>(find_object(target.bundle_instance_id));
+            std::shared_ptr<serialize::Bundle> orig_bundle = target.bundle_ref.lock();
+            if (!ab || ab->is_destroyed() || !orig_bundle || ab->bundle().get() != orig_bundle.get() ||
+                !assets::is_open()) {
+                return nullptr;
+            }
+            return assets::db().file_in_bundle(orig_bundle.get(), target.file_name);
+        }
+        return assets::is_open() ? assets::db().file(target.file_name) : nullptr;
+    };
+
+    if (!resolve_exact_file()) {
+        if (target.bundle_instance_id != 0) {
+            RERROR("scene", "LoadScene('%s'): originating AssetBundle is no longer loaded/mounted",
+                   target.scene_path.c_str());
+        } else {
+            RERROR("scene", "LoadScene(%d '%s'): scene file '%s' not found", target.build_index,
+                   target.scene_path.c_str(), target.file_name.c_str());
+        }
+        discard_pending();
         return 0;
     }
+
     const int32_t handle = run_scene_load(
-        idx, name_or_path, load_mode, [&](assets::LoadedScene& loaded) { return assets::load_scene(idx, loaded); }, {});
+        target.build_index, target.scene_path, load_mode,
+        [&](assets::LoadedScene& loaded) {
+            serialize::SerializedFile* exact_file = resolve_exact_file();
+            if (!exact_file) {
+                RERROR("scene", "LoadScene('%s'): scene file '%s' was unloaded during scene transition",
+                       target.scene_path.c_str(), target.file_name.c_str());
+                return false;
+            }
+            return assets::load_scene_file(exact_file, target.scene_path, loaded);
+        },
+        {}, pending_handle);
     // The scene's first-use list (player/first_use.h): loaded now, in the frame that is already the load's hitch.
     if (const SceneRecord* rec = handle > 0 ? find_scene(handle) : nullptr) first_use::scene_load_end(handle, rec->name);
     return handle;
+}
+
+}  // namespace
+
+int32_t load_scene_runtime(const std::string& name_or_path, int32_t build_index, int32_t load_mode) {
+    ResolvedSceneTarget target = resolve_scene_target(name_or_path, build_index);
+    if (!target.valid()) {
+        RWARN("scene", "LoadScene('%s', %d): scene not found in BuildSettings or mounted AssetBundles",
+              name_or_path.c_str(), build_index);
+        return 0;
+    }
+    return load_resolved_scene(target, load_mode, 0);
 }
 
 int32_t load_empty_scene_for_test(const std::string& name, int32_t load_mode, void (*on_awake)(int32_t handle)) {
@@ -1060,29 +1270,83 @@ intptr_t create_completed_async_op() {
     return register_async_op(std::make_shared<AsyncOpState>());
 }
 
-intptr_t queue_resource_request() {
+intptr_t queue_resource_request(int32_t retained_object_id) {
     auto op = std::make_shared<AsyncOpState>();
     op->kind = SceneOpKind::Resource;
     op->done = false;
+    if (retained_object_id != 0) op->retained_object_ids.push_back(retained_object_id);
     // Decoding has finished (progress 1), but the main thread hasn't published completion.
     return register_async_op(op);
 }
 
+intptr_t queue_async_op_with_payload(std::shared_ptr<void> payload,
+                                     std::vector<int32_t> retained_object_ids) {
+    auto op = std::make_shared<AsyncOpState>();
+    op->kind = SceneOpKind::Resource;
+    op->done = false;
+    op->payload = std::move(payload);
+    op->retained_object_ids = std::move(retained_object_ids);
+    return register_async_op(op);
+}
+
+std::shared_ptr<void> async_op_payload(intptr_t op_id) {
+    std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
+    auto it = g_async_ops.find(op_id);
+    return it != g_async_ops.end() ? it->second->payload : nullptr;
+}
+
+void async_op_complete_now(intptr_t op_id) {
+    std::shared_ptr<AsyncOpState> op;
+    {
+        std::lock_guard<platform::Mutex> lock(g_async_ops_mutex);
+        auto it = g_async_ops.find(op_id);
+        if (it == g_async_ops.end() || it->second->done) return;
+        if (it->second->kind != SceneOpKind::Resource) return;
+        op = it->second;
+        for (auto pit = g_pending_scene_ops.begin(); pit != g_pending_scene_ops.end(); ++pit) {
+            if (pit->get() == op.get()) {
+                g_pending_scene_ops.erase(pit);
+                break;
+            }
+        }
+        op->progress = 1.0f;
+        op->done = true;
+    }
+    if (op) finish_scene_op(op, "AsyncOperation.WaitForCompletion");
+}
+
 intptr_t queue_load_scene_async(const std::string& name_or_path, int32_t build_index, int32_t load_mode,
                                 bool must_complete_next_frame) {
-    int32_t idx = resolve_build_index(name_or_path, build_index);
-    if (idx < 0) {
-        RWARN("scene", "LoadSceneAsync('%s', %d): scene not found in BuildSettings", name_or_path.c_str(), build_index);
+    ResolvedSceneTarget target = resolve_scene_target(name_or_path, build_index);
+    if (!target.valid()) {
+        RWARN("scene", "LoadSceneAsync('%s', %d): scene not found in BuildSettings or mounted AssetBundles",
+              name_or_path.c_str(), build_index);
         return 0;
     }
+    // Register a pending Scene handle immediately so SceneManager.GetSceneAt(SceneManager.sceneCount - 1)
+    // returns the valid loading Scene handle before activation (required by Unity Addressables SceneProvider).
+    SceneRecord pending;
+    pending.handle = ++g_next_scene_handle;
+    pending.build_index = target.build_index;
+    pending.path = target.scene_path;
+    pending.name = scene_name_from_path(target.scene_path);
+    pending.loaded = false;
+    pending.loading = true;
+    g_scenes.push_back(pending);
+
     auto op = std::make_shared<AsyncOpState>();
     op->done = false;
     op->progress = 0.0f;
     op->allow_scene_activation = true;
     op->kind = SceneOpKind::Load;
     op->scene_name_or_path = name_or_path;
-    op->scene_build_index = idx;
+    op->scene_path = std::move(target.scene_path);
+    op->scene_file_name = std::move(target.file_name);
+    op->scene_build_index = target.build_index;
     op->scene_load_mode = load_mode;
+    op->scene_bundle_instance_id = target.bundle_instance_id;
+    op->scene_bundle_ref = std::move(target.bundle_ref);
+    op->pending_scene_handle = pending.handle;
     op->must_complete_next_frame = must_complete_next_frame;
     return register_async_op(op);
 }

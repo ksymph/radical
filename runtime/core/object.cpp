@@ -475,6 +475,7 @@ void evict_main_live(const Object* o) { g_main_cache.evict_live(o); }
 void evict_main_id(int32_t id) { g_main_cache.evict_id(id); }
 
 std::atomic<ObjectDestroyHook> g_destroy_hook{nullptr};
+std::atomic<ObjectRetireHook> g_retire_hook{nullptr};
 constexpr size_t kMaxActivityHooks = 16;
 platform::Mutex g_hooks_mutex;
 std::atomic<GameObjectActivityHook> g_activity_hooks[kMaxActivityHooks] = {};
@@ -687,6 +688,7 @@ const char* class_id_name(ClassID id) {
         case ClassID::RectTransform: return "RectTransform";
         case ClassID::PlayableDirector: return "PlayableDirector";
         case ClassID::TextAsset: return "TextAsset";
+        case ClassID::AssetBundle: return "AssetBundle";
         case ClassID::Font: return "Font";
         case ClassID::Material: return "Material";
         case ClassID::MeshRenderer: return "MeshRenderer";
@@ -950,6 +952,7 @@ void Object::register_object() {
 uint32_t next_object_creation() { return g_next_creation.load(std::memory_order_acquire); }
 
 void set_object_destroy_hook(ObjectDestroyHook hook) { g_destroy_hook.store(hook, std::memory_order_release); }
+void set_object_retire_hook(ObjectRetireHook hook) { g_retire_hook.store(hook, std::memory_order_release); }
 
 void add_game_object_activity_hook(GameObjectActivityHook hook, uint16_t observer_mask) {
     if (!hook) return;
@@ -1176,6 +1179,7 @@ bool Object::is_component() const {
         case ClassID::AnimatorController:
         case ClassID::AnimatorOverrideController:
         case ClassID::TextAsset:
+        case ClassID::AssetBundle:
         case ClassID::Font:
         case ClassID::AudioClip:
         case ClassID::MonoScript:
@@ -1211,6 +1215,7 @@ void retire_object(Object* o) {
         g_graveyard.push_back(o);
         g_graveyard_count.store(g_graveyard.size(), std::memory_order_release);
     }
+    if (ObjectRetireHook hook = g_retire_hook.load(std::memory_order_acquire)) hook(o);
 }
 
 void set_graveyard_flush_hook(GraveyardFlushHook hook) {

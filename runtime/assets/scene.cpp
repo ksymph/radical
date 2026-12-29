@@ -15,6 +15,7 @@
 
 #include "animation/legacy.h"
 #include "animation/objects.h"
+#include "assets/asset_bundle.h"
 #include "assets/asset_objects.h"
 #include "assets/assets.h"
 #include "assets/managed_fields.h"
@@ -42,6 +43,7 @@ namespace u = serialize::unity;
 
 bool g_keep_field_results = false;
 std::unordered_map<const Object*, FieldReadResult> g_field_results;
+SceneLoadMidCallbackForTest g_mid_callback_for_test = nullptr;
 
 // The Behaviour header every enabled-able component starts with.
 struct BehaviourData {
@@ -833,15 +835,46 @@ void refresh_loaded_scene_active(const std::vector<GameObject*>& game_objects) {
 }
 
 bool load_scene(int index, LoadedScene& out) {
-    out = LoadedScene();
-    out.file = "level" + std::to_string(index);
+    std::string scene_path;
     const Settings& s = settings();
-    if (index >= 0 && size_t(index) < s.scenes.size()) out.path = s.scenes[size_t(index)];
-    ser::SerializedFile* f = db().file(out.file);
+    if (index >= 0 && size_t(index) < s.scenes.size()) scene_path = s.scenes[size_t(index)];
+    return load_scene_file("level" + std::to_string(index), scene_path, out);
+}
+
+bool load_scene_file(const std::string& file_name, const std::string& scene_path, LoadedScene& out) {
+    ser::SerializedFile* f = db().file(file_name);
     if (!f) {
-        RERROR("scene", "%s not found", out.file.c_str());
+        RERROR("scene", "%s not found", file_name.c_str());
         return false;
     }
+    return load_scene_file(f, scene_path, out);
+}
+
+bool load_scene_file(ser::SerializedFile* f, const std::string& scene_path, LoadedScene& out) {
+    out = LoadedScene();
+    if (!f) {
+        RERROR("scene", "null scene SerializedFile for '%s'", scene_path.c_str());
+        return false;
+    }
+    // Pin `f` for the entire load_scene_file() lifetime (wrapping ActiveLoadGuard, Pass 1,
+    // managed OnAfterDeserialize / ScriptableObject.OnEnable callbacks, and Pass 2) so a reentrant
+    // AssetBundle.Unload(true) inside a managed callback cannot free `f` while it is still on the
+    // stack; on scope exit, unpinning immediately reclaims the deferred retired bundle.
+    struct SceneFilePinGuard {
+        ser::SerializedFile* file = nullptr;
+        explicit SceneFilePinGuard(ser::SerializedFile* p) : file(p) {
+            if (file) db().pin_file(file);
+        }
+        ~SceneFilePinGuard() {
+            if (file) {
+                db().unpin_file(file);
+                reclaim_unused_retired_bundles();
+            }
+        }
+    } file_pin_guard{f};
+
+    out.file = f->name();
+    out.path = scene_path;
     std::string table_err;
     if (!f->ensure_object_table(&table_err)) {
         RERROR("scene", "%s: failed to reload object table: %s", out.file.c_str(), table_err.c_str());
@@ -1061,15 +1094,20 @@ bool load_scene(int index, LoadedScene& out) {
             }
         }
         defer.release_callback_handles();
+        if (g_mid_callback_for_test) g_mid_callback_for_test();
         // Second pass, once every object is loaded and attached: a component that precedes its GameObject in the file
         // (a Placeholder) only gets its game_object when that GameObject loads.
         std::unordered_set<Object*> seen_standalone;
 #ifdef RADICAL_PHYSICS3D
         uint32_t active_joint_group = 0;
 #endif
+        const bool file_closing = db().is_file_closing(f);
         for (const ser::ObjectInfo& o : f->objects()) {
-            Object* obj = load(ser::ObjectHandle{f, &o});
-            if (!obj || obj->persistent_asset || fast_object_cast<GameObject>(obj)) continue;
+            // If Unload(true) ran on this scene's bundle during Pass 1 callbacks, do NOT call
+            // load() (which could resurrect newly retired persistent assets from `f`); inspect
+            // only objects still resident in the active scene scope.
+            Object* obj = file_closing ? find_loaded(f, 0, o.path_id) : load(ser::ObjectHandle{f, &o});
+            if (!obj || obj->is_destroyed() || obj->persistent_asset || fast_object_cast<GameObject>(obj)) continue;
             if (obj->is_component() && static_cast<Component*>(obj)->game_object) {
                 if (f->object_class_id(o) == u::MonoBehaviour::kClassId) {
                     if (auto* mb = fast_object_cast<MonoBehaviour>(obj)) {
@@ -1145,6 +1183,8 @@ const FieldReadResult* field_result(const Object* mb) {
 int32_t execution_order(const MonoBehaviour* mb) {
     return mb ? mb->execution_order : 0;
 }
+
+void set_scene_load_mid_callback_for_test(SceneLoadMidCallbackForTest cb) { g_mid_callback_for_test = cb; }
 
 void forget_scene_metadata(const Object* o) {
     if (!o) return;

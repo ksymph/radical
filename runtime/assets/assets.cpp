@@ -17,6 +17,7 @@
 #include "core/log.h"
 #include "core/profile.h"
 #include "player/first_use.h"
+#include "render/shader.h"
 #include "scripting/managed.h"
 #include "serialize/asset_db.h"
 #include "serialize/classes.h"
@@ -105,6 +106,29 @@ struct AssetCache {
         slots[i] = Slot{};
         used--;
     }
+    void erase_by_files(const std::unordered_set<const ser::SerializedFile*>& dead_files) {
+        if (slots.empty() || dead_files.empty()) return;
+        std::vector<Slot> kept;
+        kept.reserve(used);
+        bool removed = false;
+        for (const Slot& s : slots) {
+            if (!s.file) continue;
+            if (dead_files.count(s.file)) {
+                removed = true;
+                continue;
+            }
+            kept.push_back(s);
+        }
+        if (!removed) return;
+        std::fill(slots.begin(), slots.end(), Slot{});
+        used = 0;
+        for (const Slot& s : kept) {
+            size_t i = hash(s.file, s.path_id) & mask();
+            while (slots[i].file) i = (i + 1) & mask();
+            slots[i] = s;
+            used++;
+        }
+    }
     HeapBytes memory_bytes() const {
         HeapBytes h;
         h.add(slots.capacity() * sizeof(Slot));
@@ -177,6 +201,31 @@ struct OriginTable {
         slots[i] = Slot{};
         used--;
         return true;
+    }
+    void erase_by_files(const std::unordered_set<const ser::SerializedFile*>& dead_files,
+                        std::vector<const Object*>& removed_objs) {
+        if (slots.empty() || dead_files.empty()) return;
+        std::vector<Slot> kept;
+        kept.reserve(used);
+        bool removed = false;
+        for (const Slot& s : slots) {
+            if (!s.obj) continue;
+            if (dead_files.count(s.handle.file)) {
+                removed = true;
+                removed_objs.push_back(s.obj);
+                continue;
+            }
+            kept.push_back(s);
+        }
+        if (!removed) return;
+        std::fill(slots.begin(), slots.end(), Slot{});
+        used = 0;
+        for (const Slot& s : kept) {
+            size_t i = hash(s.obj) & mask();
+            while (slots[i].obj) i = (i + 1) & mask();
+            slots[i] = s;
+            used++;
+        }
     }
     HeapBytes memory_bytes() const {
         HeapBytes h;
@@ -357,6 +406,7 @@ EngineClassSpec engine_class_spec(int32_t id) {
         case 120: return {"UnityEngine", "LineRenderer"};
         case 128: return {"UnityEngine", "Font"};
         case 137: return {"UnityEngine", "SkinnedMeshRenderer"};
+        case 142: return {"UnityEngine", "AssetBundle"};
 #ifdef RADICAL_PHYSICS3D
         case 64: return {"UnityEngine", "MeshCollider"};
         case 134: return {"UnityEngine", "PhysicsMaterial"};
@@ -451,7 +501,7 @@ Object* make_placeholder(ser::ObjectHandle h) {
 void finish(ser::ObjectHandle h, Object* o, SceneLoadState* sc) {
     if (o->asset_finished) return;
     o->asset_finished = true;
-    const bool scene = is_scene_file(h.file);
+    const bool scene = (sc != nullptr) || is_scene_file(h.file);
     o->from_scene_file = scene;
     o->persistent_asset = !scene;
     if (o->persistent_asset) notify_persistent_asset_changed(o);
@@ -618,12 +668,10 @@ SceneLoadScope::~SceneLoadScope() {
 
 void adopt(ser::ObjectHandle h, Object* o) {
     if (!h || !o) return;
-    if (is_scene_file(h.file)) {
-        if (SceneLoadState* sc = active_scene_scope(h.file)) {
-            sc->entries[h.info->path_id].object = o;
-            finish(h, o, sc);
-            return;
-        }
+    if (SceneLoadState* sc = g_scene_load ? active_scene_scope(h.file) : nullptr) {
+        sc->entries[h.info->path_id].object = o;
+        finish(h, o, sc);
+        return;
     }
     g_cache.upsert(h.file, h.info->path_id) = o;
     finish(h, o, nullptr);
@@ -631,7 +679,7 @@ void adopt(ser::ObjectHandle h, Object* o) {
 
 bool is_loaded(ser::ObjectHandle h) {
     if (!h) return false;
-    if (SceneLoadState* sc = is_scene_file(h.file) ? active_scene_scope(h.file) : nullptr) {
+    if (SceneLoadState* sc = g_scene_load ? active_scene_scope(h.file) : nullptr) {
         auto it = sc->entries.find(h.info->path_id);
         return it != sc->entries.end() && it->second.object != nullptr;
     }
@@ -643,7 +691,7 @@ Object* find_loaded(ser::SerializedFile* from, int32_t file_id, int64_t path_id)
     if (!from || path_id == 0 || !g_open || !g_db) return nullptr;
     ser::SerializedFile* target = g_db->external_if_open(from, file_id);
     if (!target) return nullptr;
-    if (SceneLoadState* sc = is_scene_file(target) ? active_scene_scope(target) : nullptr) {
+    if (SceneLoadState* sc = g_scene_load ? active_scene_scope(target) : nullptr) {
         auto it = sc->entries.find(path_id);
         return it != sc->entries.end() ? it->second.object : nullptr;
     }
@@ -664,7 +712,7 @@ Object* load(ser::ObjectHandle h) {
                (long long)h.info->path_id);
         return nullptr;
     }
-    SceneLoadState* sc = is_scene_file(h.file) ? active_scene_scope(h.file) : nullptr;
+    SceneLoadState* sc = g_scene_load ? active_scene_scope(h.file) : nullptr;
     const int32_t cid = h.class_id();
     if (sc) {
         auto it = sc->entries.find(h.info->path_id);
@@ -852,6 +900,27 @@ void forget_objects_batch(const std::vector<Object*>& objs) {
     }
     if (!drop_list.empty()) {
         for (const Object* o : drop_list) loaded_remove(o);
+    }
+}
+
+void purge_closed_files(const std::vector<ser::SerializedFile*>& files) {
+    if (files.empty()) return;
+    std::unordered_set<const ser::SerializedFile*> dead(files.begin(), files.end());
+    render::purge_shader_warmup_files(dead);
+    std::vector<const Object*> orphaned;
+    {
+        std::lock_guard<platform::Mutex> lock(g_origin_mutex);
+        g_origin.erase_by_files(dead, orphaned);
+        for (const Object* o : orphaned) const_cast<Object*>(o)->has_asset_origin = false;
+    }
+    g_cache.erase_by_files(dead);
+    for (const Object* o : orphaned) {
+        loaded_remove(o);
+        forget_scene_metadata(o);
+    }
+    for (auto it = g_retired_persistent_ids.begin(); it != g_retired_persistent_ids.end();) {
+        if (dead.count(it->first.file)) it = g_retired_persistent_ids.erase(it);
+        else ++it;
     }
 }
 

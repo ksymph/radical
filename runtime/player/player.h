@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -150,7 +151,11 @@ Object* instantiate(Object* original, Transform* parent = nullptr, bool world_po
 
 // Object.Destroy / Object.DestroyImmediate.
 void destroy(Object* obj, float delay = 0.0f);
-void destroy_immediate(Object* obj);
+void destroy_immediate(Object* obj, bool allow_destroying_assets = false);
+// Internal bulk retirement for persistent assets (e.g. AssetBundle.Unload(true)), bypassing
+// destroy_immediate's persistent_asset guard. Sorts holders before leaf assets, forgets asset
+// cache/origin entries, runs subsystem forget batches, retires objects, and flushes graveyard when safe.
+void retire_assets_batch(std::vector<Object*> doomed);
 
 // ScriptableObject.CreateInstance(type).
 Object* create_scriptable_object(Il2CppClass* klass);
@@ -213,16 +218,21 @@ PlayableDirector* director_of_graph(const PlayableGraphHandle& g);
 
 // Multi-scene management & DontDestroyOnLoad.
 struct SceneRecord {
-    int32_t handle = 0;        // >0 for loaded scenes, -1 for DontDestroyOnLoad
+    int32_t handle = 0;        // >0 for loaded/loading scenes, -1 for DontDestroyOnLoad
     int32_t build_index = -1;
     std::string path;
     std::string name;
     bool loaded = true;
+    bool loading = false;      // true while LoadSceneAsync is pending activation
 };
 void dont_destroy_on_load(Object* obj);
 int32_t scene_count();
+int32_t loaded_scene_count();
 int32_t active_scene_handle();
 bool scene_is_loaded(int32_t handle);
+bool can_streamed_level_be_loaded(const std::string& name_or_path);
+bool can_streamed_level_be_loaded(int32_t build_index);
+int32_t build_index_by_scene_path(const std::string& name_or_path);
 bool set_active_scene(int32_t handle);
 const SceneRecord* find_scene(int32_t handle);
 int32_t scene_at(int32_t index);
@@ -299,9 +309,20 @@ bool merge_scenes(int32_t source, int32_t destination);
 
 // AsyncOperation native handles (owned by the player; safe across GC finalizer calls).
 intptr_t create_completed_async_op();
-intptr_t queue_resource_request();
+intptr_t queue_resource_request(int32_t retained_object_id = 0);
+intptr_t queue_async_op_with_payload(std::shared_ptr<void> payload,
+                                     std::vector<int32_t> retained_object_ids = {});
+std::shared_ptr<void> async_op_payload(intptr_t op_id);
+// Synchronously completes a pending non-scene AsyncOperation (e.g. AssetBundleCreateRequest.assetBundle,
+// AssetBundleRequest.asset / allAssets, AssetBundleUnloadOperation.WaitForCompletion), marking isDone = true,
+// progress = 1.0f, removing it from the pending queue, and invoking completed callbacks cleanly.
+void async_op_complete_now(intptr_t op_id);
 void async_op_set_managed(intptr_t op_id, Il2CppObject* self);
 void async_op_destroy(intptr_t op_id);
+// TEST-ONLY seams for AsyncOperation queue & streamed-scene activation tests.
+void tick_async_scene_ops_for_test(const std::string& where = "test", bool startup = false);
+using AsyncOpCompletedObserver = void (*)(intptr_t op_id);
+void set_async_op_completed_observer_for_test(AsyncOpCompletedObserver observer);
 bool async_op_is_done(intptr_t op_id);
 // Start-up's managed engine init: whether the method of this UnityEngine class (ClassLibraryInitializer,
 // UnitySynchronizationContext) is skipped. Only ClassLibraryInitializer.Init, and only in a build that couldn't

@@ -1,5 +1,8 @@
 #include "serialize/asset_db.h"
 
+#include <algorithm>
+#include <unordered_set>
+
 #include "core/log.h"
 #include "serialize/deferred_source.h"
 
@@ -86,9 +89,322 @@ Bundle* AssetDatabase::ensure_data_bundle() {
     return data_bundle_.get();
 }
 
+bool AssetDatabase::is_bundle_mounted(const Bundle* bundle) const {
+    if (!bundle) return false;
+    for (const auto& existing : mounted_bundles_)
+        if (existing.get() == bundle) return true;
+    return false;
+}
+
+bool AssetDatabase::mount_bundle(std::shared_ptr<Bundle> bundle, std::string* conflict_entry) {
+    if (!bundle) return false;
+    if (is_bundle_mounted(bundle.get())) return true;
+
+    // Reject duplicate archive member names BEFORE modifying active maps so two bundles never
+    // alias the same SerializedFile* or stream in files_ / streams_ (which would UAF on unload).
+    for (const Bundle::Entry& e : bundle->entries()) {
+        std::string norm = to_lower(e.path);
+        for (char& c : norm)
+            if (c == '\\') c = '/';
+        size_t lead = 0;
+        while (lead < norm.size() && norm[lead] == '/') ++lead;
+        if (lead) norm.erase(0, lead);
+        const std::string base = base_name(norm);
+
+        for (const auto& existing : mounted_bundles_) {
+            if (existing->find_entry(e.path) != nullptr ||
+                (!base.empty() && existing->find_entry(base) != nullptr)) {
+                if (conflict_entry) *conflict_entry = e.path;
+                return false;
+            }
+        }
+        if (files_.count(norm) != 0 || (!base.empty() && files_.count(base) != 0)) {
+            if (conflict_entry) *conflict_entry = e.path;
+            return false;
+        }
+        if (auto it = streams_.find(norm); it != streams_.end() && it->second != nullptr) {
+            if (conflict_entry) *conflict_entry = e.path;
+            return false;
+        }
+        if (!base.empty()) {
+            if (auto it = streams_.find(base); it != streams_.end() && it->second != nullptr) {
+                if (conflict_entry) *conflict_entry = e.path;
+                return false;
+            }
+        }
+    }
+
+    mounted_bundles_.push_back(std::move(bundle));
+    // Clear negative lookups so previously missing cross-bundle externals and streams now resolve.
+    missing_.clear();
+    for (auto& kv : external_cache_) {
+        for (ExternalSlot& slot : kv.second) {
+            if (slot.resolved && !slot.target) slot.resolved = false;
+        }
+    }
+    for (auto it = streams_.begin(); it != streams_.end();) {
+        if (!it->second) it = streams_.erase(it);
+        else ++it;
+    }
+    return true;
+}
+
+std::vector<SerializedFile*> AssetDatabase::files_from_bundle(const Bundle* bundle) const {
+    std::vector<SerializedFile*> out;
+    if (!bundle) return out;
+    for (SerializedFile* sf : order_) {
+        auto it = file_bundle_.find(sf);
+        if (it != file_bundle_.end() && it->second == bundle) out.push_back(sf);
+    }
+    return out;
+}
+
+void AssetDatabase::evict_file_caches(SerializedFile* f) {
+    if (!f) return;
+    const auto& objs = f->objects();
+    if (!objs.empty()) {
+        const uintptr_t begin = reinterpret_cast<uintptr_t>(objs.data());
+        const uintptr_t end = reinterpret_cast<uintptr_t>(objs.data() + objs.size());
+        for (auto it = cache_.begin(); it != cache_.end();) {
+            const uintptr_t p = reinterpret_cast<uintptr_t>(it->first);
+            if (p >= begin && p < end) {
+                if (it->second.ptr) it->second.del(it->second.ptr);
+                it = cache_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // Embedded TypeTrees live inside `f`; evict any compiled Programs keyed by them before `f` is freed.
+    std::unordered_set<const void*> dead_trees;
+    for (const SerializedType& t : f->types())
+        if (t.tree) dead_trees.insert(t.tree.get());
+    for (const SerializedType& t : f->ref_types())
+        if (t.tree) dead_trees.insert(t.tree.get());
+    if (!dead_trees.empty()) {
+        for (auto it = programs_.begin(); it != programs_.end();) {
+            if (dead_trees.count(it->first.first)) it = programs_.erase(it);
+            else ++it;
+        }
+    }
+}
+
+void AssetDatabase::pin_file(const SerializedFile* f) {
+    if (f) ++file_pins_[f];
+}
+
+void AssetDatabase::unpin_file(const SerializedFile* f) {
+    if (!f) return;
+    auto it = file_pins_.find(f);
+    if (it == file_pins_.end()) return;
+    if (--it->second == 0) file_pins_.erase(it);
+}
+
+bool AssetDatabase::is_file_pinned(const SerializedFile* f) const {
+    if (!f) return false;
+    auto it = file_pins_.find(f);
+    return it != file_pins_.end() && it->second > 0;
+}
+
+bool AssetDatabase::is_file_closing(const SerializedFile* f) const {
+    if (!f) return false;
+    auto it = retired_file_owner_.find(f);
+    return it != retired_file_owner_.end() && it->second && it->second->force_reclaim_when_unpinned;
+}
+
+std::vector<SerializedFile*> AssetDatabase::unpinned_force_reclaim_files() const {
+    std::vector<SerializedFile*> out;
+    for (const auto& rb : retired_bundles_) {
+        if (!rb || !rb->force_reclaim_when_unpinned) continue;
+        bool any_pinned = false;
+        for (const auto& sf : rb->files) {
+            if (is_file_pinned(sf.get())) {
+                any_pinned = true;
+                break;
+            }
+        }
+        if (any_pinned) continue;
+        for (const auto& sf : rb->files) {
+            if (sf) out.push_back(sf.get());
+        }
+    }
+    return out;
+}
+
+void AssetDatabase::unmount_bundle(const std::shared_ptr<Bundle>& bundle, bool close_files) {
+    if (!bundle) return;
+    const Bundle* target = bundle.get();
+    mounted_bundles_.erase(std::remove_if(mounted_bundles_.begin(), mounted_bundles_.end(),
+                                          [target](const std::shared_ptr<Bundle>& b) { return b.get() == target; }),
+                           mounted_bundles_.end());
+
+    std::unordered_set<SerializedFile*> owned_files;
+    for (auto it = file_bundle_.begin(); it != file_bundle_.end();) {
+        if (it->second == target) {
+            owned_files.insert(const_cast<SerializedFile*>(it->first));
+            it = file_bundle_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    bool any_pinned = false;
+    for (SerializedFile* sf : owned_files) {
+        if (is_file_pinned(sf)) {
+            any_pinned = true;
+            break;
+        }
+    }
+    const bool destroy_now = close_files && !any_pinned;
+
+    if (!owned_files.empty()) {
+        if (destroy_now) {
+            for (SerializedFile* sf : owned_files) {
+                evict_file_caches(sf);
+                external_cache_.erase(sf);
+            }
+            for (auto& kv : external_cache_) {
+                for (ExternalSlot& slot : kv.second) {
+                    if (slot.target && owned_files.count(slot.target)) {
+                        slot.target = nullptr;
+                        slot.resolved = false;
+                    }
+                }
+            }
+        } else {
+            // Preserve intra-bundle external_cache_ links between SerializedFiles of the SAME
+            // retiring bundle; clear cross-bundle links in both directions so active files never
+            // stay bound to retired files and retired files do not hold stale external links.
+            for (auto& kv : external_cache_) {
+                const bool owner_in_bundle = (owned_files.count(const_cast<SerializedFile*>(kv.first)) != 0);
+                for (ExternalSlot& slot : kv.second) {
+                    if (!slot.target) continue;
+                    const bool target_in_bundle = (owned_files.count(slot.target) != 0);
+                    if (owner_in_bundle != target_in_bundle) {
+                        slot.target = nullptr;
+                        slot.resolved = false;
+                    }
+                }
+            }
+        }
+        order_.erase(std::remove_if(order_.begin(), order_.end(),
+                                    [&](SerializedFile* sf) { return owned_files.count(sf) != 0; }),
+                     order_.end());
+        if (destroy_now) {
+            for (auto it = files_.begin(); it != files_.end();) {
+                if (owned_files.count(it->second.get())) it = files_.erase(it);
+                else ++it;
+            }
+        }
+    }
+    if (destroy_now) {
+        for (auto it = stream_bundle_.begin(); it != stream_bundle_.end();) {
+            if (it->second == target) {
+                streams_.erase(it->first);
+                it = stream_bundle_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        missing_.clear();
+        return;
+    }
+
+    auto rb = std::make_unique<RetiredBundle>();
+    rb->bundle = bundle;
+    rb->force_reclaim_when_unpinned = close_files;
+    if (!owned_files.empty()) {
+        for (auto it = files_.begin(); it != files_.end();) {
+            if (owned_files.count(it->second.get())) {
+                SerializedFile* raw = it->second.get();
+                const std::string key = it->first;
+                const std::string base = to_lower(base_name(key));
+                rb->files.push_back(std::move(it->second));
+                rb->files_by_key[key] = raw;
+                if (!base.empty()) rb->files_by_key.emplace(base, raw);
+                retired_file_owner_[raw] = rb.get();
+                it = files_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto it = stream_bundle_.begin(); it != stream_bundle_.end();) {
+        if (it->second == target) {
+            if (auto sit = streams_.find(it->first); sit != streams_.end()) {
+                if (sit->second) rb->streams[it->first] = std::move(sit->second);
+                streams_.erase(sit);
+            }
+            it = stream_bundle_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    retired_bundles_.push_back(std::move(rb));
+    missing_.clear();
+}
+
+size_t AssetDatabase::reclaim_retired_bundles(const std::unordered_set<const SerializedFile*>& referenced_files,
+                                              std::vector<SerializedFile*>* reclaimed_files) {
+    if (retired_bundles_.empty()) return 0;
+    size_t reclaimed = 0;
+    std::unordered_set<const SerializedFile*> dead_files;
+    for (auto it = retired_bundles_.begin(); it != retired_bundles_.end();) {
+        RetiredBundle& rb = **it;
+        bool pinned = false;
+        bool in_use = false;
+        for (const auto& sf : rb.files) {
+            if (is_file_pinned(sf.get())) {
+                pinned = true;
+                break;
+            }
+            if (!rb.force_reclaim_when_unpinned && referenced_files.count(sf.get()) != 0) {
+                in_use = true;
+            }
+        }
+        if (pinned || in_use) {
+            ++it;
+            continue;
+        }
+        for (const auto& sf : rb.files) {
+            SerializedFile* raw = sf.get();
+            dead_files.insert(raw);
+            if (reclaimed_files) reclaimed_files->push_back(raw);
+            evict_file_caches(raw);
+            external_cache_.erase(raw);
+            retired_file_owner_.erase(raw);
+        }
+        it = retired_bundles_.erase(it);
+        ++reclaimed;
+    }
+    if (!dead_files.empty()) {
+        for (auto& kv : external_cache_) {
+            for (ExternalSlot& slot : kv.second) {
+                if (slot.target && dead_files.count(slot.target)) {
+                    slot.target = nullptr;
+                    slot.resolved = false;
+                }
+            }
+        }
+    }
+    return reclaimed;
+}
+
+const std::string& AssetDatabase::game_unity_version() {
+    if (game_unity_version_.empty() && !probing_ggm_) {
+        probing_ggm_ = true;
+        if (SerializedFile* ggm = file("globalgamemanagers")) {
+            if (!SerializedFile::is_stripped_version(ggm->unity_version()))
+                game_unity_version_ = ggm->unity_version();
+        }
+        probing_ggm_ = false;
+    }
+    return game_unity_version_;
+}
+
 std::unique_ptr<IFile> AssetDatabase::open_member(const std::string& name, bool check_overlay, bool try_loose_basename,
-                                                  bool* from_overlay) {
+                                                  bool* from_overlay, const Bundle** from_bundle) {
     if (from_overlay) *from_overlay = false;
+    if (from_bundle) *from_bundle = nullptr;
     if (check_overlay && !overlay_dir_.empty()) {
         if (std::unique_ptr<IFile> f = fs_.open(join_path(overlay_dir_, name))) {
             if (from_overlay) *from_overlay = true;
@@ -105,41 +421,140 @@ std::unique_ptr<IFile> AssetDatabase::open_member(const std::string& name, bool 
     if (Bundle* b = ensure_data_bundle()) {
         if (const Bundle::Entry* e = b->find_entry(name)) return b->open_entry(*e);
     }
+    for (const std::shared_ptr<Bundle>& b : mounted_bundles_) {
+        if (const Bundle::Entry* e = b->find_entry(name)) {
+            if (from_bundle) *from_bundle = b.get();
+            return b->open_entry(*e);
+        }
+    }
     return nullptr;
 }
 
 bool AssetDatabase::has_file(const std::string& name) {
-    std::string key = to_lower(name);
-    for (char& c : key)
+    std::string resolved = name;
+    std::string lower = to_lower(resolved);
+    for (char& c : lower)
         if (c == '\\') c = '/';
-    if (files_.count(key)) return true;
-    return open_member(name, true, false) != nullptr;
+    if (starts_with(lower, "archive:/")) {
+        resolved = external_name(resolved);
+        lower = to_lower(resolved);
+        for (char& c : lower)
+            if (c == '\\') c = '/';
+    }
+    if (files_.count(lower)) return true;
+    return open_member(resolved, true, false) != nullptr;
 }
 
 SerializedFile* AssetDatabase::file(const std::string& name) {
-    std::string key = to_lower(name);
+    std::string resolved = name;
+    std::string key = to_lower(resolved);
     for (char& c : key)
         if (c == '\\') c = '/';
+    if (starts_with(key, "archive:/")) {
+        resolved = external_name(resolved);
+        key = to_lower(resolved);
+        for (char& c : key)
+            if (c == '\\') c = '/';
+    }
     auto it = files_.find(key);
     if (it != files_.end()) return it->second.get();
     if (missing_.count(key)) return nullptr;
     bool from_overlay = false;
-    std::unique_ptr<IFile> f = open_member(name, true, false, &from_overlay);
-    if (from_overlay) RLOG("serialize", "%s: from the overlay %s", name.c_str(), overlay_dir_.c_str());
+    const Bundle* owner_bundle = nullptr;
+    std::unique_ptr<IFile> f = open_member(resolved, true, false, &from_overlay, &owner_bundle);
+    if (from_overlay) RLOG("serialize", "%s: from the overlay %s", resolved.c_str(), overlay_dir_.c_str());
     if (!f) {
         missing_[key] = true;
         return nullptr;
     }
+    // Provide the game's Unity version (from globalgamemanagers, or the bundle's revision if unavailable)
+    // as a fallback for SerializedFiles whose Unity version was stripped to "0.0.0".
+    const std::string* fallback_ver = nullptr;
+    if (key != "globalgamemanagers") {
+        const std::string& gv = game_unity_version();
+        if (!gv.empty()) {
+            fallback_ver = &gv;
+        } else if (owner_bundle && !SerializedFile::is_stripped_version(owner_bundle->revision())) {
+            fallback_ver = &owner_bundle->revision();
+        }
+    }
     std::string error;
-    std::unique_ptr<SerializedFile> sf = SerializedFile::open(std::move(f), name, &schemas_, &error);
+    std::unique_ptr<SerializedFile> sf = SerializedFile::open(std::move(f), resolved, &schemas_, &error, fallback_ver);
     if (!sf) {
-        RWARN("serialize", "%s: %s", name.c_str(), error.c_str());
+        RWARN("serialize", "%s: %s", resolved.c_str(), error.c_str());
         missing_[key] = true;
         return nullptr;
     }
+    if (key == "globalgamemanagers" && !SerializedFile::is_stripped_version(sf->unity_version())) {
+        game_unity_version_ = sf->unity_version();
+    }
     SerializedFile* raw = sf.get();
     files_[key] = std::move(sf);
+    if (owner_bundle) file_bundle_[raw] = owner_bundle;
     order_.push_back(raw);
+    return raw;
+}
+
+SerializedFile* AssetDatabase::file_in_bundle(const Bundle* bundle, const std::string& name) {
+    if (!bundle || !is_bundle_mounted(bundle)) return nullptr;
+    std::string resolved = name;
+    std::string key = to_lower(resolved);
+    for (char& c : key)
+        if (c == '\\') c = '/';
+    if (starts_with(key, "archive:/")) {
+        resolved = external_name(resolved);
+        key = to_lower(resolved);
+        for (char& c : key)
+            if (c == '\\') c = '/';
+    }
+    if (!bundle->find_entry(resolved)) return nullptr;
+    SerializedFile* sf = file(resolved);
+    if (!sf) return nullptr;
+    auto it = file_bundle_.find(sf);
+    return (it != file_bundle_.end() && it->second == bundle) ? sf : nullptr;
+}
+
+SerializedFile* AssetDatabase::file_in_retired_bundle(RetiredBundle& rb, const std::string& name) {
+    if (!rb.bundle) return nullptr;
+    std::string resolved = name;
+    std::string key = to_lower(resolved);
+    for (char& c : key)
+        if (c == '\\') c = '/';
+    if (starts_with(key, "archive:/")) {
+        resolved = external_name(resolved);
+        key = to_lower(resolved);
+        for (char& c : key)
+            if (c == '\\') c = '/';
+    }
+    const std::string base = to_lower(base_name(key));
+    if (auto it = rb.files_by_key.find(key); it != rb.files_by_key.end()) return it->second;
+    if (!base.empty()) {
+        if (auto it = rb.files_by_key.find(base); it != rb.files_by_key.end()) return it->second;
+    }
+    const Bundle::Entry* e = rb.bundle->find_entry(resolved);
+    if (!e && !base.empty()) e = rb.bundle->find_entry(base);
+    if (!e) return nullptr;
+    std::unique_ptr<IFile> f = rb.bundle->open_entry(*e);
+    if (!f) return nullptr;
+    const std::string* fallback_ver = nullptr;
+    const std::string& gv = game_unity_version();
+    if (!gv.empty()) fallback_ver = &gv;
+    else if (!SerializedFile::is_stripped_version(rb.bundle->revision())) fallback_ver = &rb.bundle->revision();
+    std::string error;
+    std::unique_ptr<SerializedFile> sf = SerializedFile::open(std::move(f), e->path, &schemas_, &error, fallback_ver);
+    if (!sf) {
+        RWARN("serialize", "%s (retired bundle): %s", e->path.c_str(), error.c_str());
+        return nullptr;
+    }
+    SerializedFile* raw = sf.get();
+    rb.files.push_back(std::move(sf));
+    rb.files_by_key[key] = raw;
+    if (!base.empty()) rb.files_by_key[base] = raw;
+    std::string entry_key = to_lower(e->path);
+    for (char& c : entry_key)
+        if (c == '\\') c = '/';
+    rb.files_by_key[entry_key] = raw;
+    retired_file_owner_[raw] = &rb;
     return raw;
 }
 
@@ -203,6 +618,17 @@ void AssetDatabase::release_object_table(SerializedFile* f) {
     f->release_object_table();
 }
 
+namespace {
+
+bool bundle_owns_entry(const Bundle* b, const std::string& ext_name) {
+    if (!b) return false;
+    if (b->find_entry(ext_name) != nullptr) return true;
+    const std::string base = base_name(ext_name);
+    return !base.empty() && b->find_entry(base) != nullptr;
+}
+
+}  // namespace
+
 SerializedFile* AssetDatabase::external(SerializedFile* from, int32_t file_id) {
     if (!from) return nullptr;
     if (file_id == 0) return from;
@@ -212,7 +638,27 @@ SerializedFile* AssetDatabase::external(SerializedFile* from, int32_t file_id) {
     if (slots.size() != n) slots.resize(n);
     ExternalSlot& slot = slots[static_cast<size_t>(file_id - 1)];
     if (!slot.resolved) {
-        slot.target = file(external_name(from->externals()[static_cast<size_t>(file_id - 1)].path));
+        const std::string ext = external_name(from->externals()[static_cast<size_t>(file_id - 1)].path);
+        SerializedFile* target = nullptr;
+        bool owned_by_origin_bundle = false;
+        // Generation-aware resolution: if `from`'s own bundle (retired or active) OWNS an entry
+        // matching `ext`, resolve strictly inside THAT bundle generation (never falling through to
+        // active `files_` even if opening fails). Only fall through to active `file()` when `ext`
+        // is a genuine cross-bundle / external dependency outside `from`'s own bundle.
+        if (auto rit = retired_file_owner_.find(from); rit != retired_file_owner_.end() && rit->second) {
+            RetiredBundle& rb = *rit->second;
+            if (bundle_owns_entry(rb.bundle.get(), ext)) {
+                owned_by_origin_bundle = true;
+                target = file_in_retired_bundle(rb, ext);
+            }
+        } else if (auto ait = file_bundle_.find(from); ait != file_bundle_.end() && ait->second) {
+            if (bundle_owns_entry(ait->second, ext)) {
+                owned_by_origin_bundle = true;
+                target = file_in_bundle(ait->second, ext);
+            }
+        }
+        if (!owned_by_origin_bundle) target = file(ext);
+        slot.target = target;
         slot.resolved = true;
     }
     return slot.target;
@@ -227,7 +673,28 @@ SerializedFile* AssetDatabase::external_if_open(SerializedFile* from, int32_t fi
         const ExternalSlot& slot = cit->second[static_cast<size_t>(file_id - 1)];
         if (slot.resolved) return slot.target;
     }
-    const std::string key = to_lower(external_name(from->externals()[static_cast<size_t>(file_id - 1)].path));
+    const std::string ext = external_name(from->externals()[static_cast<size_t>(file_id - 1)].path);
+    const std::string key = to_lower(ext);
+    if (auto rit = retired_file_owner_.find(from); rit != retired_file_owner_.end() && rit->second) {
+        const RetiredBundle& rb = *rit->second;
+        if (bundle_owns_entry(rb.bundle.get(), ext)) {
+            if (auto it = rb.files_by_key.find(key); it != rb.files_by_key.end()) return it->second;
+            const std::string base = to_lower(base_name(key));
+            if (!base.empty()) {
+                if (auto it = rb.files_by_key.find(base); it != rb.files_by_key.end()) return it->second;
+            }
+            return nullptr;  // owned by this retired bundle but not opened yet; never leak active files_
+        }
+    } else if (auto ait = file_bundle_.find(from); ait != file_bundle_.end() && ait->second) {
+        if (bundle_owns_entry(ait->second, ext)) {
+            auto it = files_.find(key);
+            if (it != files_.end()) {
+                auto bit = file_bundle_.find(it->second.get());
+                if (bit != file_bundle_.end() && bit->second == ait->second) return it->second.get();
+            }
+            return nullptr;  // owned by this active bundle but not opened yet
+        }
+    }
     auto it = files_.find(key);
     return it != files_.end() ? it->second.get() : nullptr;
 }
@@ -358,24 +825,98 @@ std::unique_ptr<IFile> AssetDatabase::open_stream(const std::string& path) {
     return open_member(external_name(path), false, true);
 }
 
+std::unique_ptr<IFile> AssetDatabase::open_bundle_stream(const SerializedFile* origin, const std::string& path) {
+    if (!origin) return nullptr;
+    const std::string name = external_name(path);
+    if (auto rit = retired_file_owner_.find(origin); rit != retired_file_owner_.end()) {
+        Bundle* b = rit->second ? rit->second->bundle.get() : nullptr;
+        if (b) {
+            if (const Bundle::Entry* e = b->find_entry(name)) return b->open_entry(*e);
+        }
+        return nullptr;
+    }
+    if (auto ait = file_bundle_.find(origin); ait != file_bundle_.end()) {
+        const Bundle* target = ait->second;
+        for (const std::shared_ptr<Bundle>& b : mounted_bundles_) {
+            if (b.get() == target) {
+                if (const Bundle::Entry* e = b->find_entry(name)) return b->open_entry(*e);
+                break;
+            }
+        }
+    }
+    return nullptr;
+}
+
+std::unique_ptr<IFile> AssetDatabase::open_stream(const SerializedFile* origin, const std::string& path) {
+    if (auto bf = open_bundle_stream(origin, path)) return bf;
+    return open_stream(path);
+}
+
 IFile* AssetDatabase::stream_file(const std::string& path) {
     std::string name = external_name(path);
     std::string key = to_lower(name);
     auto it = streams_.find(key);
     if (it != streams_.end()) return it->second.get();
-    std::unique_ptr<IFile> f = open_member(name, false, true);
+    const Bundle* owner_bundle = nullptr;
+    std::unique_ptr<IFile> f = open_member(name, false, true, nullptr, &owner_bundle);
     if (!f) RWARN("serialize", "stream file %s not found", path.c_str());
     IFile* raw = f.get();
     streams_[key] = std::move(f);
+    if (owner_bundle) stream_bundle_[key] = owner_bundle;
     return raw;
 }
 
-bool AssetDatabase::read_stream(const unity::StreamRef& s, std::vector<uint8_t>& out) { return read_stream(s, 0, out); }
+IFile* AssetDatabase::stream_file(const SerializedFile* origin, const std::string& path) {
+    if (origin) {
+        const std::string name = external_name(path);
+        const std::string key = to_lower(name);
+        if (auto rit = retired_file_owner_.find(origin); rit != retired_file_owner_.end() && rit->second) {
+            RetiredBundle& rb = *rit->second;
+            if (auto sit = rb.streams.find(key); sit != rb.streams.end()) return sit->second.get();
+            if (rb.bundle) {
+                if (const Bundle::Entry* e = rb.bundle->find_entry(name)) {
+                    std::unique_ptr<IFile> f = rb.bundle->open_entry(*e);
+                    IFile* raw = f.get();
+                    rb.streams[key] = std::move(f);
+                    return raw;
+                }
+            }
+        } else if (auto ait = file_bundle_.find(origin); ait != file_bundle_.end()) {
+            const Bundle* target = ait->second;
+            for (const std::shared_ptr<Bundle>& b : mounted_bundles_) {
+                if (b.get() == target) {
+                    if (const Bundle::Entry* e = b->find_entry(name)) {
+                        auto it = streams_.find(key);
+                        if (it != streams_.end() && it->second) return it->second.get();
+                        std::unique_ptr<IFile> f = b->open_entry(*e);
+                        IFile* raw = f.get();
+                        streams_[key] = std::move(f);
+                        stream_bundle_[key] = target;
+                        return raw;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return stream_file(path);
+}
+
+bool AssetDatabase::read_stream(const unity::StreamRef& s, std::vector<uint8_t>& out) { return read_stream(nullptr, s, 0, out); }
+
+bool AssetDatabase::read_stream(const SerializedFile* origin, const unity::StreamRef& s, std::vector<uint8_t>& out) {
+    return read_stream(origin, s, 0, out);
+}
 
 bool AssetDatabase::read_stream(const unity::StreamRef& s, uint64_t skip, std::vector<uint8_t>& out) {
+    return read_stream(nullptr, s, skip, out);
+}
+
+bool AssetDatabase::read_stream(const SerializedFile* origin, const unity::StreamRef& s, uint64_t skip,
+                                std::vector<uint8_t>& out) {
     out.clear();
     if (s.empty() || skip >= s.size) return false;
-    IFile* f = stream_file(s.path);
+    IFile* f = stream_file(origin, s.path);
     if (!f || s.size - skip > SIZE_MAX) return false;
     out.resize(static_cast<size_t>(s.size - skip));
     return f->read(s.offset + skip, out.data(), out.size());
@@ -391,9 +932,14 @@ bool AssetDatabase::read_blob(SerializedFile* f, const BlobRef& b, uint64_t skip
 }
 
 bool AssetDatabase::read_stream_range(const unity::StreamRef& s, uint64_t skip, void* dst, size_t len) {
+    return read_stream_range(nullptr, s, skip, dst, len);
+}
+
+bool AssetDatabase::read_stream_range(const SerializedFile* origin, const unity::StreamRef& s, uint64_t skip, void* dst,
+                                      size_t len) {
     if (s.empty() || skip > s.size || len > s.size - skip) return false;
     if (len == 0) return true;
-    IFile* f = stream_file(s.path);
+    IFile* f = stream_file(origin, s.path);
     return f && f->read(s.offset + skip, dst, len);
 }
 
@@ -465,6 +1011,10 @@ AssetDatabase::MemoryStats AssetDatabase::memory_stats() const {
     }
     SerializedFile::shared_read_cache_memory(m.file_read_caches, m.read_cache_files);
     if (data_bundle_) m.data_bundle = data_bundle_->memory_bytes();
+    for (const std::shared_ptr<Bundle>& b : mounted_bundles_)
+        if (b) m.data_bundle.add(b->memory_bytes());
+    for (const auto& rb : retired_bundles_)
+        if (rb && rb->bundle) m.data_bundle.add(rb->bundle->memory_bytes());
     m.schemas = schemas_.memory_bytes();
 
     // std::map node: color + 3 pointers + key/value pair.
