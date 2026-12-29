@@ -1829,6 +1829,45 @@ index 689bd02..b9be5ad 100644
 +        Dn2CppBaseCondVar::notify_all();
      }
  };
+diff --git a/runtime/core/intrinsics/dn2cpp_string_core.cpp b/runtime/core/intrinsics/dn2cpp_string_core.cpp
+index 95b0d65..4ddf3a5 100644
+--- a/runtime/core/intrinsics/dn2cpp_string_core.cpp
++++ b/runtime/core/intrinsics/dn2cpp_string_core.cpp
+@@ -480,19 +480,25 @@ int32_t dn2cpp_string_equals(Dn2CppString* a, Dn2CppString* b)
+         static_cast<size_t>(a->length) * sizeof(char16_t)) == 0 ? 1 : 0;
+ }
+ 
+-// Deterministic FNV-1a over `length` raw UTF-16 code units. Stable within a run
+-// and well distributed; we don't reproduce the BCL's randomized Marvin hash. A
+-// ReadOnlySpan<char> hashed here matches the string carrying the same code units
+-// (string.GetHashCode delegates to it), which an ordinal alternate-key lookup
+-// — Dictionary<string,…>.GetAlternateLookup<ReadOnlySpan<char>>() — requires.
++// Unity Mono/IL2CPP GetLegacyNonRandomizedHashCode (classic .NET Framework / Mono
++// 64-bit DJB2-pair hash over `length` raw UTF-16 code units). Deterministic across
++// runs and architectures (PC x64 and PS Vita ARMv7); first-party Unity packages
++// such as Addressables 2.x persist `"ContentCatalogData".GetHashCode()` (0x0DE38942)
++// in binary headers. A ReadOnlySpan<char> hashed here matches the string carrying
++// the same code units (string.GetHashCode delegates to it), which an ordinal
++// alternate-key lookup — Dictionary<string,…>.GetAlternateLookup<ReadOnlySpan<char>>()
++// — requires.
+ int32_t dn2cpp_chars_hashcode(const char16_t* p, int32_t length)
+ {
+-    uint32_t hash = 2166136261u;
+-    for (int32_t i = 0; i < length; i++)
++    uint32_t h1 = 5381u;
++    uint32_t h2 = 5381u;
++    for (int32_t i = 0; i < length; i += 2)
+     {
+-        hash = (hash ^ static_cast<uint16_t>(p[i])) * 16777619u;
++        h1 = ((h1 << 5) + h1) ^ static_cast<uint16_t>(p[i]);
++        if (i + 1 < length)
++            h2 = ((h2 << 5) + h2) ^ static_cast<uint16_t>(p[i + 1]);
+     }
+-    return static_cast<int32_t>(hash);
++    return static_cast<int32_t>(h1 + (h2 * 1566083941u));
+ }
+ 
+ int32_t dn2cpp_string_hashcode(Dn2CppString* s)
 diff --git a/runtime/core/intrinsics/dn2cpp_system_array.cpp b/runtime/core/intrinsics/dn2cpp_system_array.cpp
 index d951f79..000e6dc 100644
 --- a/runtime/core/intrinsics/dn2cpp_system_array.cpp
