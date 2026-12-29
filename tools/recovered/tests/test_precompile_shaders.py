@@ -76,6 +76,28 @@ class PrecompileShadersTest(unittest.TestCase):
                         precomp.first_launch_jobs(tmp, tmp, "cg.txt", sys.executable)
                 self.assertEqual(export.call_args.kwargs["cg_programs"], "cg.txt")
 
+    def test_compact_first_launch(self):
+        header = struct.pack("<4sIIII", b"RCGJ", 2, 2, 1, 3) + b"src"
+        def job(key, index, alias):
+            return struct.pack("<QBIIIIQ", key, 1, 0, index, 0, 1, alias)
+        blob = header + job(1, 0, 2) + job(3, 0, 4)
+        jobs = precomp.parse_cg_jobs(blob)
+        self.assertEqual([j["aliases"] for j in jobs], [(2,), (4,)])
+        self.assertIs(jobs[0]["source"], jobs[1]["source"])
+        for tail in (job(3, 1, 4), job(3, 0, 2), job(3, 0, 1), job(3, 0, 4)[:-1]):
+            with self.assertRaises(precomp.PrecompileError):
+                precomp.parse_cg_jobs(header + job(1, 0, 2) + tail)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(precomp, "export_jobs") as export:
+            path = Path(tmp) / "cg-jobs.bin"
+            export.return_value = path, None
+            path.write_bytes(blob)
+            self.assertEqual(precomp.first_launch_jobs(tmp, tmp, None, sys.executable), (blob, 2))
+            self.assertTrue(export.call_args.kwargs["launch"])
+            with path.open("wb") as stream:
+                stream.truncate(precomp.LAUNCH_FILE_LIMIT)
+            with self.assertRaisesRegex(precomp.PrecompileError, "must be below"):
+                precomp.first_launch_jobs(tmp, tmp, None, sys.executable)
+
     def test_rcgj_roundtrip_and_errors(self):
         jobs = [
             {

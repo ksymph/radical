@@ -767,21 +767,68 @@ std::vector<uint8_t> encode_cg_jobs(const std::vector<CgCompileJob>& jobs) {
         put64(out, j.key);
         out.push_back(j.stage == Stage::Vertex ? 0 : 1);
         put_str(out, j.label);
-        put_str(out, j.source);
+        put_str(out, j.text());
         put32(out, uint32_t(j.defines.size()));
         for (const std::string& d : j.defines) put_str(out, d);
     }
     return out;
 }
 
-bool decode_cg_jobs(const uint8_t* data, size_t size, std::vector<CgCompileJob>& out, std::string& why) {
+std::vector<uint8_t> encode_launch_jobs(const std::vector<CgCompileJob>& jobs) {
+    const auto groups = group_launch_jobs(jobs);
+    std::vector<uint8_t> out(kJobsMagic, kJobsMagic + 4);
+    put32(out, 2);
+    put32(out, uint32_t(groups.size()));
+    std::map<std::string_view, uint32_t> ids;
+    std::vector<const std::string*> sources;
+    for (const auto& group : groups) {
+        const auto& source = jobs[group.jobs.front()].text();
+        if (ids.emplace(source, uint32_t(sources.size())).second) sources.push_back(&source);
+    }
+    put32(out, uint32_t(sources.size()));
+    for (const auto* source : sources) put_str(out, *source);
+    for (const auto& group : groups) {
+        const auto& j = jobs[group.jobs.front()];
+        put64(out, j.key);
+        out.push_back(j.stage == Stage::Vertex ? 0 : 1);
+        put_str(out, j.label);
+        put32(out, ids.at(j.text()));
+        put32(out, uint32_t(j.defines.size()));
+        for (const auto& d : j.defines) put_str(out, d);
+        put32(out, uint32_t(group.jobs.size() - 1));
+        for (size_t i = 1; i < group.jobs.size(); ++i) put64(out, jobs[group.jobs[i]].key);
+    }
+    return out;
+}
+
+uint64_t launch_key(const LaunchAliases& aliases, uint64_t key) {
+    auto it = aliases.find(key);
+    return it == aliases.end() ? key : it->second;
+}
+
+bool decode_cg_jobs(const uint8_t* data, size_t size, std::vector<CgCompileJob>& out, std::string& why,
+                    LaunchAliases* aliases) {
+    if (aliases) aliases->clear();
     out.clear();
     if (!data || size < 12 || std::memcmp(data, kJobsMagic, 4) != 0) return why = "bad RCGJ magic", false;
     const uint32_t ver = get32(data + 4);
-    if (ver != kJobsVersion) return why = "unsupported RCGJ version", false;
+    const bool compact = ver == 2 && aliases;
+    if (ver != kJobsVersion && !compact) return why = "unsupported RCGJ version", false;
     const uint32_t count = get32(data + 8);
     if (count > kMaxJobs) return why = "too many compile jobs", false;
     size_t pos = 12;
+    std::vector<std::shared_ptr<const std::string>> sources;
+    if (compact) {
+        if (pos + 4 > size) return why = "truncated source count", false;
+        const uint32_t n = get32(data + pos);
+        pos += 4;
+        if (n > count) return why = "too many sources", false;
+        for (uint32_t i = 0; i < n; ++i) {
+            auto source = std::make_shared<std::string>();
+            if (!get_str(data, size, pos, kMaxJobString, *source)) return why = "bad shared source", false;
+            sources.push_back(std::move(source));
+        }
+    }
     out.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
         if (pos + 9 > size) return why = "truncated job header", false;
@@ -792,7 +839,11 @@ bool decode_cg_jobs(const uint8_t* data, size_t size, std::vector<CgCompileJob>&
         if (st > 1) return why = "bad shader stage", false;
         j.stage = st == 0 ? Stage::Vertex : Stage::Fragment;
         if (!get_str(data, size, pos, kMaxJobString, j.label)) return why = "bad job label", false;
-        if (!get_str(data, size, pos, kMaxJobString, j.source)) return why = "bad job source", false;
+        if (compact) {
+            if (pos + 4 > size || get32(data + pos) >= sources.size()) return why = "bad source index", false;
+            j.shared_source = sources[get32(data + pos)];
+            pos += 4;
+        } else if (!get_str(data, size, pos, kMaxJobString, j.source)) return why = "bad job source", false;
         if (pos + 4 > size) return why = "truncated defines count", false;
         const uint32_t ndefs = get32(data + pos);
         pos += 4;
@@ -803,8 +854,20 @@ bool decode_cg_jobs(const uint8_t* data, size_t size, std::vector<CgCompileJob>&
             if (!get_str(data, size, pos, 4096, d)) return why = "bad define string", false;
             j.defines.push_back(std::move(d));
         }
+        if (compact) {
+            if (pos + 4 > size) return why = "truncated alias count", false;
+            const uint32_t n = get32(data + pos);
+            pos += 4;
+            if (n > kMaxJobs - count - aliases->size() || n > (size - pos) / 8)
+                return why = "invalid alias count", false;
+            for (uint32_t k = 0; k < n; ++k, pos += 8)
+                if (!aliases->emplace(get64(data + pos), j.key).second) return why = "duplicate alias", false;
+        }
         out.push_back(std::move(j));
     }
+    if (compact)
+        for (const auto& j : out)
+            if (aliases->count(j.key)) return why = "alias shadows a shader job", false;
     if (pos != size) return why = "trailing bytes in RCGJ bundle", false;
     return true;
 }
@@ -893,7 +956,7 @@ bool ident_char(char c) { return ident_start(c) || (c >= '0' && c <= '9'); }
 // Keep comments and inactive branches. A false positive only costs an extra compile.
 // Join continued lines before checking identifiers and token paste operators.
 bool launch_defines(const CgCompileJob& job, std::vector<std::string_view>& used) {
-    std::string_view source = job.source;
+    std::string_view source = job.text();
     std::string joined;
     if (source.find('\\') != source.npos) {
         joined.reserve(source.size());
@@ -936,7 +999,7 @@ std::vector<LaunchGroup> group_launch_jobs(const std::vector<CgCompileJob>& jobs
         size_t group = groups.size();
         std::vector<std::string_view> used;
         if (launch_defines(job, used))
-            group = seen.emplace(Key{job.stage, job.source, std::move(used)}, group).first->second;
+            group = seen.emplace(Key{job.stage, job.text(), std::move(used)}, group).first->second;
         if (group == groups.size()) groups.emplace_back();
         groups[group].jobs.push_back(i);
     }

@@ -229,7 +229,7 @@ void add_cg_job(std::map<uint64_t, gfx::gxm::CgCompileJob>& jobs, gfx::Stage sta
 // Exports every Vita Cg -> GXP compile job needed by the game's serialized shaders (all variants of every
 // shader that matches a built-in or game Cg program, all vertex/fragment cross-variant pair alternates, plus
 // GXM's internal programs) without loading GameAssembly or creating a GPU device.
-int export_cg_jobs(const std::string& out_dir, const Platform& os) {
+int export_cg_jobs(const std::string& out_dir, const Platform& os, bool launch) {
     os.make_dirs(out_dir);
     serialize::AssetDatabase& db = assets::db();
     // assets::open() opens files lazily; exporting every shader's Cg jobs needs every serialized file in the data dir.
@@ -267,7 +267,7 @@ int export_cg_jobs(const std::string& out_dir, const Platform& os) {
     std::vector<gfx::gxm::CgCompileJob> ordered;
     ordered.reserve(jobs.size());
     for (auto& kv : jobs) ordered.push_back(std::move(kv.second));
-    const std::vector<uint8_t> bin = gfx::gxm::encode_cg_jobs(ordered);
+    const auto bin = launch ? gfx::gxm::encode_launch_jobs(ordered) : gfx::gxm::encode_cg_jobs(ordered);
 
     const std::string bin_path = join_path(out_dir, "cg-jobs.bin", os.path_sep);
     const std::string tsv_path = join_path(out_dir, "cg-jobs.tsv", os.path_sep);
@@ -317,7 +317,7 @@ void usage(const Platform& os) {
                  "               [--game-assembly <%s> [--il2cpp-data <dir>]] [--plugins <dir>]\n"
                  "               [--steam-appid <id>] [--texture-pack <manifest> [--texture-budget <MiB>]]\n"
                  "               [--cg-programs <manifest>] [--texture-subst <manifest>|none]\n"
-                 "               [--export-cg-jobs <dir>] [--shader-sources-digest]\n"
+                 "               [--export-cg-jobs <dir> | --export-launch-jobs <dir>] [--shader-sources-digest]\n"
                  "  --frames N         stop after N frames (positive integer; omit to run until the game quits or the window is closed)\n"
                  "  --steam-appid <id>  optional: write steam_appid.txt (1..4294967295) in <work>/run for un-stubbed\n"
                  "                      Steam binaries; when omitted, any existing steam_appid.txt is removed\n"
@@ -334,6 +334,7 @@ struct CliOptions {
     int frames = 0;                // no limit
     bool ignore_quit = false;
     bool print_shader_digest = false;
+    bool launch_jobs = false;
 };
 
 int parse_cli(const std::vector<std::string>& args, const Platform& os, CliOptions& opt) {
@@ -364,7 +365,10 @@ int parse_cli(const std::vector<std::string>& args, const Platform& os, CliOptio
         else if (a == "--texture-pack" && i + 1 < argc) opt.pack_manifest = args[++i];
         else if (a == "--cg-programs" && i + 1 < argc) opt.cg_manifest = args[++i];
         else if (a == "--texture-subst" && i + 1 < argc) opt.subst_manifest = args[++i];
-        else if (a == "--export-cg-jobs" && i + 1 < argc) opt.export_cg_jobs_dir = args[++i];
+        else if ((a == "--export-cg-jobs" || a == "--export-launch-jobs") && i + 1 < argc) {
+            opt.launch_jobs = a == "--export-launch-jobs";
+            opt.export_cg_jobs_dir = args[++i];
+        }
         else if (a == "--shader-sources-digest") {
             opt.print_shader_digest = true;
             return 0;
@@ -806,7 +810,7 @@ int run(const std::vector<std::string>& args, const Platform& os) {
     const assets::Settings& settings = assets::settings();
 
     if (!opt.export_cg_jobs_dir.empty()) {
-        const int rc = export_cg_jobs(opt.export_cg_jobs_dir, os);
+        const int rc = export_cg_jobs(opt.export_cg_jobs_dir, os, opt.launch_jobs);
         log_close();
         os.fast_exit(rc);
     }
