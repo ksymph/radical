@@ -1,15 +1,47 @@
-# Appends a line to the build-time log (docs/build.md): when, which checkout and build folder, the target, how long
-# the build has run, and the compiler cache's hits. CMakeLists.txt runs it after radical links (TARGET=radical) and
-# after every default target is built (TARGET=all):
-#
-#   cmake -DTIMES=<tsv> -DCHECKOUT=<dir> -DBUILD_DIR=<dir> -DCCACHE=ON|OFF -DTARGET=<name> -P tools/build_times.cmake
-#
-# The build's start comes from .ninja_log: an entry's end (ms since the build started) and its output's time give the
-# start, and the entries at the end of the log that agree on it are this build's. The cache's hits are the lines
-# ccache appended to <build>/ccache-stats.log (its stats_log) since the build started; <build>/build-times.state
-# remembers where that was. The work runs in a child process whose result is ignored, so the log can never fail a
-# build.
+# Included at configure time, then run with cmake -P before compilation, after radical links and after all
+# default executables link. The two reports share one start time and one pair of log offsets (docs/build.md).
+if(NOT CMAKE_SCRIPT_MODE_FILE)
+  set(_times_cmd "${CMAKE_COMMAND}" "-DTIMES=${RADICAL_BUILD_TIMES_FILE}" "-DCHECKOUT=${CMAKE_SOURCE_DIR}"
+      "-DBUILD_DIR=${CMAKE_BINARY_DIR}" "-DCCACHE=${RADICAL_CCACHE_USED}")
+  add_custom_target(radical_build_start
+    COMMAND ${_times_cmd} -DTARGET=start -P "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
 
+  # Ninja order-only dependencies run once even for a parallel build, without making any objects dirty.
+  # Include libraries and subdirectories: their compiles can start before the executable's own sources.
+  function(radical_time_targets dir excluded)
+    if(NOT excluded)
+      get_property(excluded DIRECTORY "${dir}" PROPERTY EXCLUDE_FROM_ALL)
+    endif()
+    get_property(targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(t IN LISTS targets)
+      get_target_property(kind ${t} TYPE)
+      if(kind MATCHES "^(EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY)$")
+        add_dependencies(${t} radical_build_start)
+        get_target_property(skip ${t} EXCLUDE_FROM_ALL)
+        if(kind STREQUAL "EXECUTABLE" AND NOT excluded AND NOT skip)
+          list(APPEND _times_exes ${t})
+        endif()
+      endif()
+    endforeach()
+    get_property(children DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+    foreach(child IN LISTS children)
+      radical_time_targets("${child}" "${excluded}")
+    endforeach()
+    set(_times_exes "${_times_exes}" PARENT_SCOPE)
+  endfunction()
+  set(_times_exes "")
+  radical_time_targets("${CMAKE_SOURCE_DIR}" FALSE)
+  add_custom_command(TARGET radical POST_BUILD
+    COMMAND ${_times_cmd} -DTARGET=radical -P "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
+  add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/build-times.stamp"
+    COMMAND ${_times_cmd} -DTARGET=all -P "${CMAKE_CURRENT_LIST_FILE}"
+    COMMAND "${CMAKE_COMMAND}" -E touch "${CMAKE_BINARY_DIR}/build-times.stamp"
+    DEPENDS ${_times_exes} VERBATIM)
+  add_custom_target(radical_build_times ALL DEPENDS "${CMAKE_BINARY_DIR}/build-times.stamp")
+  return()
+endif()
+
+# Keep all log and state I/O in a child so errors never fail the build.
 if(NOT DEFINED RADICAL_BUILD_TIMES_CHILD)
   execute_process(COMMAND "${CMAKE_COMMAND}" -DRADICAL_BUILD_TIMES_CHILD=1 "-DTIMES=${TIMES}" "-DCHECKOUT=${CHECKOUT}"
                           "-DBUILD_DIR=${BUILD_DIR}" "-DCCACHE=${CCACHE}" "-DTARGET=${TARGET}" -P "${CMAKE_CURRENT_LIST_FILE}"
@@ -17,116 +49,67 @@ if(NOT DEFINED RADICAL_BUILD_TIMES_CHILD)
   return()
 endif()
 
-string(TIMESTAMP now_s "%s" UTC)
-math(EXPR now_ms "${now_s} * 1000")
-
-# This build's entries in .ninja_log (v5 and later: start ms, end ms, output time, output, hash).
-set(seconds "")
-set(compiles 0)
-set(t0_ms "")
-set(anchor "")
-set(regen "")
-set(starts "")
+unset(ENV{SOURCE_DATE_EPOCH})
+if(CMAKE_VERSION VERSION_LESS 3.23)
+  string(TIMESTAMP now "%s000000" UTC)
+else()
+  string(TIMESTAMP now "%s%f" UTC)
+endif()
+math(EXPR now_ms "${now} / 1000")
 set(log "${BUILD_DIR}/.ninja_log")
-if(EXISTS "${log}")
-  file(SIZE "${log}" size)
-  set(offset 0)
-  if(size GREATER 1048576)
-    math(EXPR offset "${size} - 1048576")
-  endif()
-  file(READ "${log}" text OFFSET ${offset})
-  string(REPLACE ";" "," text "${text}")
-  string(REPLACE "\n" ";" lines "${text}")
-  list(REVERSE lines)
-  foreach(line IN LISTS lines)
-    if(NOT line MATCHES "^([0-9]+)\t([0-9]+)\t([0-9]+)\t([^\t]+)\t")
-      continue()
+set(stats "${BUILD_DIR}/ccache-stats.log")
+set(state "${BUILD_DIR}/build-times.state")
+if("${TARGET}" STREQUAL "start")
+  set(ninja_from 0)
+  set(stats_from 0)
+  if(EXISTS "${log}")
+    file(SIZE "${log}" ninja_from)
+    # Ninja restarts after regenerating build.ninja. Only add the duration if the last edge was that
+    # regeneration. All outputs of the edge share its start, end and command hash.
+    math(EXPR offset "${ninja_from} - 65536")
+    if(offset LESS 0)
+      set(offset 0)
     endif()
-    set(end_ms "${CMAKE_MATCH_2}")
-    set(mtime "${CMAKE_MATCH_3}")
-    set(out "${CMAKE_MATCH_4}")
-    if(mtime STREQUAL "0")
-      continue()
-    endif()
-    # Ninja's output time: on Windows 100 ns units since 2001-01-01 less 10400 s (its own constant), elsewhere ns
-    # since 1970. Converted to ms since 1970, less the entry's end, it is when the build started.
-    if(CMAKE_HOST_WIN32)
-      math(EXPR start "${mtime} / 10000 + 978296800000 - ${end_ms}")
-    else()
-      math(EXPR start "${mtime} / 1000000 - ${end_ms}")
-    endif()
-    # The entry's output time less its end is when the build started, give or take: an output can be written well
-    # before its step ends, and a step that didn't rewrite its output (restat) keeps an older time. The build's start
-    # is the median of the starts within a minute of the newest entry's, or, when the build re-ran CMake first (its
-    # build.ninja entry), that step's start: Ninja then restarts, and the later steps count from the restart.
-    if(anchor STREQUAL "")
-      math(EXPR idle "${now_ms} - ${start} - ${end_ms}")
-      if(idle GREATER 600000)
-        continue()  # an earlier build's, or an output that wasn't rewritten
-      endif()
-      set(anchor ${start})
-    endif()
-    if(out MATCHES "(^|[/\\])build\\.ninja$")
-      # CMake re-ran: Ninja restarted when it ended, so its end is the anchor's start.
-      math(EXPR d "${start} + ${end_ms} - ${anchor}")
-      if(d LESS 60000 AND d GREATER -60000 AND (regen STREQUAL "" OR start LESS regen))
-        set(regen ${start})
+    file(READ "${log}" tail OFFSET ${offset})
+    if(tail MATCHES "(^|\n)([0-9]+)\t([0-9]+)\t[0-9]+\t[^\t\n]+\t([0-9a-f]+)\n$")
+      set(end_ms "${CMAKE_MATCH_3}")
+      if(tail MATCHES "(^|\n)${CMAKE_MATCH_2}\t${end_ms}\t[0-9]+\tbuild\\.ninja\t${CMAKE_MATCH_4}\n")
+        math(EXPR now_ms "${now_ms} - ${end_ms}")
       endif()
     endif()
-    math(EXPR d "${start} - ${anchor}")
-    if(d GREATER 60000 OR d LESS -60000)
-      continue()
-    endif()
-    list(APPEND starts ${start})
-    if(out MATCHES "\\.(obj|o)$")
-      math(EXPR compiles "${compiles} + 1")
-    endif()
-  endforeach()
-  if(starts)
-    list(SORT starts COMPARE NATURAL)
-    list(LENGTH starts n)
-    math(EXPR mid "${n} / 2")
-    list(GET starts ${mid} t0_ms)
-    if(NOT regen STREQUAL "" AND regen LESS t0_ms)
-      set(t0_ms ${regen})
-    endif()
   endif()
-  if(NOT t0_ms STREQUAL "")
-    math(EXPR tenths "(${now_ms} - ${t0_ms}) / 100")
-    math(EXPR whole "${tenths} / 10")
-    math(EXPR frac "${tenths} % 10")
-    set(seconds "${whole}.${frac}")
+  if(CCACHE AND EXISTS "${stats}")
+    file(SIZE "${stats}" stats_from)
   endif()
+  file(WRITE "${state}" "start ${now_ms} ${ninja_from} ${stats_from}\n")
+  return()
 endif()
 
-# The compiler cache's results since the build started.
+file(READ "${state}" st)
+if(NOT st MATCHES "^start ([0-9]+) ([0-9]+) ([0-9]+)")
+  return()
+endif()
+set(start_ms "${CMAKE_MATCH_1}")
+set(ninja_from "${CMAKE_MATCH_2}")
+set(stats_from "${CMAKE_MATCH_3}")
+file(READ "${log}" text OFFSET ${ninja_from})
+# The start step writes the state just before it finishes. Include Ninja's elapsed time up to that point.
+if(text MATCHES "(^|\n)[0-9]+\t([0-9]+)\t[0-9]+\tCMakeFiles/radical_build_start[^\t]*\t")
+  math(EXPR start_ms "${start_ms} - ${CMAKE_MATCH_2}")
+endif()
+math(EXPR tenths "(${now_ms} - ${start_ms}) / 100")
+math(EXPR whole "${tenths} / 10")
+math(EXPR frac "${tenths} % 10")
+set(seconds "${whole}.${frac}")
+
+string(REGEX MATCHALL "\t[^\t\n]+\\.(obj|o)\t" objects "${text}")
+list(LENGTH objects compiles)
+
 set(hits "")
 set(misses "")
 set(rate "")
-set(stats "${BUILD_DIR}/ccache-stats.log")
-set(state "${BUILD_DIR}/build-times.state")
-if(CCACHE AND EXISTS "${stats}" AND NOT t0_ms STREQUAL "")
-  file(SIZE "${stats}" size)
-  set(from 0)
-  if(EXISTS "${state}")
-    file(READ "${state}" st)
-    if(st MATCHES "^(-?[0-9]+) ([0-9]+) ([0-9]+)")
-      math(EXPR d "${CMAKE_MATCH_1} - ${t0_ms}")
-      if(d LESS_EQUAL 60000 AND d GREATER_EQUAL -60000)
-        set(from ${CMAKE_MATCH_2})  # an earlier line of this build: the same start
-        set(t0_ms ${CMAKE_MATCH_1})
-      else()
-        set(from ${CMAKE_MATCH_3})
-      endif()
-    endif()
-  endif()
-  if(from GREATER size)
-    set(from 0)  # the stats log was deleted since
-  endif()
-  set(text "")
-  if(size GREATER from)
-    file(READ "${stats}" text OFFSET ${from})
-  endif()
+if(CCACHE AND EXISTS "${stats}")
+  file(READ "${stats}" text OFFSET ${stats_from})
   string(REGEX MATCHALL "(^|\n)(direct|preprocessed)_cache_hit\r?\n" h "${text}")
   string(REGEX MATCHALL "(^|\n)cache_miss\r?\n" m "${text}")
   list(LENGTH h hits)
@@ -138,7 +121,6 @@ if(CCACHE AND EXISTS "${stats}" AND NOT t0_ms STREQUAL "")
     math(EXPR frac "${pct} % 10")
     set(rate "${whole}.${frac}%")
   endif()
-  file(WRITE "${state}" "${t0_ms} ${from} ${size}\n")
 endif()
 
 string(TIMESTAMP when "%Y-%m-%d %H:%M:%S")
