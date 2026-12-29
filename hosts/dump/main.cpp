@@ -397,6 +397,8 @@ int show_file(AssetDatabase& db, SerializedFile* f) {
     std::printf("%s\n  format %u, %s-endian, Unity %s, platform %d, type trees %s\n", f->name().c_str(), f->format(),
                 f->big_endian() ? "big" : "little", f->unity_version().c_str(), f->target_platform(),
                 f->has_type_trees() ? "yes" : "no");
+    if (f->effective_unity_version() != f->unity_version())
+        std::printf("  effective Unity version: %s\n", f->effective_unity_version().c_str());
     std::printf("  file size %" PRIu64 ", metadata %u, data at %" PRIu64 "\n", f->file_size(), f->metadata_size(),
                 f->data_offset());
     std::printf("  schema: %s\n", f->schema() ? f->schema()->unity_version().c_str() : "(none)");
@@ -531,10 +533,19 @@ int show_bundle(AssetDatabase& db, StdFileSystem& fs, const std::string& path) {
     }
     std::printf("bundle format %u, %s / %s, %zu blocks, %zu members\n", b->format(), b->engine_version().c_str(),
                 b->revision().c_str(), b->blocks().size(), b->entries().size());
+    const std::string* fallback_ver = nullptr;
+    if (!db.data_dir().empty()) {
+        const std::string& gv = db.game_unity_version();
+        if (!gv.empty()) fallback_ver = &gv;
+    }
+    if (!fallback_ver && !SerializedFile::is_stripped_version(b->revision())) {
+        fallback_ver = &b->revision();
+    }
     for (const Bundle::Entry& e : b->entries()) {
         std::printf("member %s  offset %" PRIu64 " size %" PRIu64 " flags %u\n", e.path.c_str(), e.offset, e.size, e.flags);
         if (!(e.flags & 4)) continue;
-        std::unique_ptr<SerializedFile> sf = SerializedFile::open(b->open_entry(e), e.path, &db.schemas(), &error);
+        std::unique_ptr<SerializedFile> sf =
+            SerializedFile::open(b->open_entry(e), e.path, &db.schemas(), &error, fallback_ver);
         if (!sf) {
             std::printf("  not a serialized file: %s\n", error.c_str());
             continue;

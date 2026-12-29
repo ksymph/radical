@@ -88,8 +88,9 @@ public:
     ~SerializedFile();
     // Parses the header and metadata. The schema for the file's Unity version comes from schemas
     // (may be null: then only embedded type trees are available). When the file has a stripped Unity
-    // version ("0.0.0" / empty) and `fallback_unity_version` is non-empty, that version is used to
-    // select the schema. On failure returns nullptr and sets *error.
+    // version ("0.0.0" / empty) and `fallback_unity_version` is non-stripped, that version is stored
+    // as `effective_unity_version()` and used to select the schema. On failure returns nullptr and
+    // sets *error.
     static std::unique_ptr<SerializedFile> open(std::unique_ptr<IFile> file, std::string name, SchemaSet* schemas,
                                                 std::string* error = nullptr,
                                                 const std::string* fallback_unity_version = nullptr);
@@ -105,6 +106,11 @@ public:
     uint64_t data_offset() const { return data_offset_; }
     uint32_t metadata_size() const { return metadata_size_; }
     const std::string& unity_version() const { return unity_version_; }
+    // Effective Unity version: `unity_version()` when non-stripped, otherwise the resolved fallback
+    // (or loaded schema) version, or the raw `unity_version()` if none was available.
+    const std::string& effective_unity_version() const {
+        return effective_unity_version_.empty() ? unity_version_ : effective_unity_version_;
+    }
     int32_t target_platform() const { return platform_; }
     bool has_type_trees() const { return enable_type_tree_; }
     const std::string& user_information() const { return user_info_; }
@@ -178,6 +184,7 @@ private:
     uint64_t file_size_ = 0;
     uint64_t data_offset_ = 0;
     std::string unity_version_;
+    std::string effective_unity_version_;
     int32_t platform_ = 0;
     bool enable_type_tree_ = true;
     int32_t big_id_enabled_ = 0;

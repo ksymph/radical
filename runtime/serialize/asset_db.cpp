@@ -393,8 +393,8 @@ const std::string& AssetDatabase::game_unity_version() {
     if (game_unity_version_.empty() && !probing_ggm_) {
         probing_ggm_ = true;
         if (SerializedFile* ggm = file("globalgamemanagers")) {
-            if (!SerializedFile::is_stripped_version(ggm->unity_version()))
-                game_unity_version_ = ggm->unity_version();
+            if (!SerializedFile::is_stripped_version(ggm->effective_unity_version()))
+                game_unity_version_ = ggm->effective_unity_version();
         }
         probing_ggm_ = false;
     }
@@ -476,7 +476,11 @@ SerializedFile* AssetDatabase::file(const std::string& name) {
             fallback_ver = &gv;
         } else if (owner_bundle && !SerializedFile::is_stripped_version(owner_bundle->revision())) {
             fallback_ver = &owner_bundle->revision();
+        } else if (data_bundle_ && !SerializedFile::is_stripped_version(data_bundle_->revision())) {
+            fallback_ver = &data_bundle_->revision();
         }
+    } else if (data_bundle_ && !SerializedFile::is_stripped_version(data_bundle_->revision())) {
+        fallback_ver = &data_bundle_->revision();
     }
     std::string error;
     std::unique_ptr<SerializedFile> sf = SerializedFile::open(std::move(f), resolved, &schemas_, &error, fallback_ver);
@@ -485,8 +489,8 @@ SerializedFile* AssetDatabase::file(const std::string& name) {
         missing_[key] = true;
         return nullptr;
     }
-    if (key == "globalgamemanagers" && !SerializedFile::is_stripped_version(sf->unity_version())) {
-        game_unity_version_ = sf->unity_version();
+    if (key == "globalgamemanagers" && !SerializedFile::is_stripped_version(sf->effective_unity_version())) {
+        game_unity_version_ = sf->effective_unity_version();
     }
     SerializedFile* raw = sf.get();
     files_[key] = std::move(sf);
@@ -716,7 +720,7 @@ const Program* AssetDatabase::program(SerializedFile* f, const ObjectInfo& o, co
     auto key = std::make_pair(static_cast<const void*>(l.tree), static_cast<const void*>(&table));
     auto it = programs_.find(key);
     if (it != programs_.end()) return it->second.get();
-    std::string context = std::string(table.name) + " @ " + f->unity_version();
+    std::string context = std::string(table.name) + " @ " + f->effective_unity_version();
     std::unique_ptr<Program> p = Program::compile(*l.tree, table, quiet ? nullptr : context.c_str());
     const Program* raw = p.get();
     programs_[key] = std::move(p);

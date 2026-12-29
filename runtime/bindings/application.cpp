@@ -38,7 +38,7 @@ struct RationalTime {
 // Older players return strings directly. Their reported version must match the installed data.
 RADICAL_ICALL("UnityEngine.Application::get_unityVersion()", Il2CppString*, application_version_direct, ()) {
     auto* file = assets::is_open() ? assets::db().file("globalgamemanagers") : nullptr;
-    return il2cpp::il2cpp_string_new(file ? file->unity_version().c_str() : "");
+    return il2cpp::il2cpp_string_new(file ? file->effective_unity_version().c_str() : "");
 }
 
 RADICAL_ICALL("UnityEngine.Application::get_persistentDataPath()", Il2CppString*, application_persistent_direct, ()) {
@@ -114,6 +114,13 @@ RADICAL_ICALL("UnityEngine.Application::get_systemLanguage()", int32_t, applicat
 
 RADICAL_ICALL("UnityEngine.Application::get_unityVersion_Injected(UnityEngine.Bindings.ManagedSpanWrapper&)", void,
               application_get_unity_version, (ManagedSpanWrapper* ret)) {
+    if (assets::is_open()) {
+        const std::string& ver = assets::db().game_unity_version();
+        if (!ver.empty()) {
+            managed::set_out_string(ret, ver);
+            return;
+        }
+    }
     managed::set_out_string(ret, "6000.0.60f1");
 }
 

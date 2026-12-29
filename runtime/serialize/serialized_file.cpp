@@ -96,12 +96,16 @@ bool SerializedFile::parse(SchemaSet* schemas, const std::string* fallback_unity
     r.seek(header_size);
 
     if (format_ >= 7) r.cstr(unity_version_);
+    if (is_stripped_version(unity_version_) && fallback_unity_version &&
+        !is_stripped_version(*fallback_unity_version)) {
+        effective_unity_version_ = *fallback_unity_version;
+    }
     if (schemas) {
-        const std::string& schema_ver =
-            (is_stripped_version(unity_version_) && fallback_unity_version && !fallback_unity_version->empty())
-                ? *fallback_unity_version
-                : unity_version_;
-        schema_ = schemas->get(schema_ver);
+        schema_ = schemas->get(effective_unity_version());
+        if (effective_unity_version_.empty() && is_stripped_version(unity_version_) && schema_ &&
+            !is_stripped_version(schema_->unity_version())) {
+            effective_unity_version_ = schema_->unity_version();
+        }
     }
     if (format_ >= 8) platform_ = r.i32();
     if (format_ >= 13) enable_type_tree_ = r.boolean();
@@ -483,6 +487,7 @@ SerializedFile::MemoryStats SerializedFile::memory_stats() const {
     m.types.add(sizeof(SerializedFile));
     m.types.add(string_heap_bytes(name_));
     m.types.add(string_heap_bytes(unity_version_));
+    m.types.add(string_heap_bytes(effective_unity_version_));
     m.types.add(string_heap_bytes(user_info_));
     auto add_types = [&](const std::vector<SerializedType>& tv) {
         m.types.add(tv.capacity() * sizeof(SerializedType));
