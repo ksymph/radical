@@ -339,6 +339,40 @@ class CgJobsTests(unittest.TestCase):
                 lambda name: b"void main()\x00{}",
             )
 
+    def test_compact_jobs_share_sources_and_keep_distinct_compiler_inputs(self):
+        from precompile_shaders import parse_cg_jobs
+
+        src = "#ifdef USE_LIGHT\nfloat4 main() {}\n#endif\n"
+        jobs = [cg_jobs.CgCompileJob(i, stage, str(i), src, defs) for i, stage, defs in [
+            (4, 1, []), (3, 0, ["USE_LIGHT"]), (2, 0, ["UNUSED"]), (1, 0, [])]]
+        blob = cg_jobs.encode_launch_jobs(jobs)
+        self.assertEqual(blob.count(src.encode()), 1)
+        self.assertEqual(blob, cg_jobs.encode_launch_jobs(jobs[::-1]))
+        groups = parse_cg_jobs(blob)
+        self.assertEqual([(j["key"], j["aliases"]) for j in groups], [(1, (2,)), (3, ()), (4, ())])
+        for unsafe in ("#include <source>", "FOO ## BAR", "??=define"):
+            pair = [cg_jobs.CgCompileJob(i, 0, "", unsafe, [f"FLAG{i}"]) for i in (1, 2)]
+            self.assertEqual(len(parse_cg_jobs(cg_jobs.encode_launch_jobs(pair))), 2)
+        for bad in ([], jobs + jobs):
+            with self.assertRaises(cg_jobs.CgJobsError):
+                cg_jobs.encode_launch_jobs(bad)
+
+    def test_rigid_variant_and_cross_stage_selection(self):
+        programs = cg_jobs.parse_cg_programs(
+            "radical-cg-programs 1\n"
+            "program\tTest/Lit\t0\t-\tbase.cg\tfrag.cg\n"
+            "program\tTest/Lit\t0\tPOINT\tpoint.cg\tfrag.cg\n",
+            lambda name: "#ifdef RADICAL_RIGID_VS\n#endif\n" if name == "point.cg" else name)
+        shader = cg_jobs.ShaderSpec(name="Test/Lit", subshaders=[[cg_jobs.PassSpec(
+            pass_index=0,
+            vs_variants=[cg_jobs.VariantSpec(keywords=[k]) for k in ("A", "B")],
+            ps_variants=[cg_jobs.VariantSpec(keywords=["POINT", k]) for k in ("X", "Y")])]])
+        jobs = cg_jobs.generate_cg_jobs([shader], game_programs=programs, builtin_cg=self.builtin)
+        rigid = [j for j in jobs if "RADICAL_RIGID_VS" in j.defines]
+        self.assertEqual({tuple(j.defines) for j in rigid}, {("A", "RADICAL_RIGID_VS"), ("B", "RADICAL_RIGID_VS")})
+        self.assertTrue(all(j.stage == cg_jobs.STAGE_VERTEX for j in rigid))
+        self.assertEqual({tuple(j.defines) for j in jobs if j.source == "frag.cg"}, {("POINT", "X"), ("POINT", "Y")})
+
     def test_generate_jobs_features_and_overrides(self):
         # 1. UI/Default with straight alpha (Unity 5.3) vs premultiplied alpha (Unity 6)
         ui_straight = cg_jobs.ShaderSpec(

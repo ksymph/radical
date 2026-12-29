@@ -168,7 +168,9 @@ static class RecoveredRepairs
         "[--forbid ...] [--forbid-native ...] | check <dll> [--forbid ...] [--forbid-native ...] | gaps <dll> <out.txt> | refs <dll> <assembly name> [<out.tsv>] [--native <prefix>] | " +
         "bind <dll> <assembly name> <dir> | closure <dir> <assembly name>... | gate <assembly name> <in.dll> <out.dll> <gate list>";
 
-    static int Main(string[] argv)
+    static int Main(string[] argv) { return Run(argv); }
+
+    internal static int Run(string[] argv)
     {
         var a = new Args(argv, "rules", "rules-except", "pass", "forbid", "forbid-native", "native");
         if (a.Error != null) { Console.WriteLine(a.Error); Console.WriteLine(Usage); return 2; }

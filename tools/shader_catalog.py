@@ -66,7 +66,7 @@ def checksum(path):
     return crc
 
 
-def generate(data, schemas, dump):
+def generate(data, schemas, dump, *, scanner=None):
     initial = roots(data)
     ggm = data / actual_name(data, "globalgamemanagers")
     build_crc = checksum(ggm)
@@ -77,7 +77,7 @@ def generate(data, schemas, dump):
         if name in files:
             continue
         files[name] = (data / name).stat()
-        shaders, externals = scan(dump, data, schemas, name)
+        shaders, externals = (scanner or scan)(dump, data, schemas, name)
         names.update(shaders)
         pending.update(n for n in externals if n not in files)
     # Only check for concurrent writes during generation. No timestamps travel with the pack.
