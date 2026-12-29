@@ -2712,10 +2712,10 @@ def stage_vpk(p, a):
     log(f"vpk: {p.vpk / 'radical_vita_game.vpk'}")
 
 
-def parser():
+def parser(*, add_help=True):
     # allow_abbrev=False: no option can be given by a prefix of its name (--pa for --pack), so a port's wrapper that
     # fixes --pack and --work knows every spelling of them.
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False)
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], allow_abbrev=False, add_help=add_help)
     ap.add_argument("stages", nargs="*", choices=["tools"] + STAGES + [[]], default=[])
     ap.add_argument("--api-version", action="store_true", help="print the pipeline and run-harness API versions")
     ap.add_argument("--pack", help="the game pack: a folder holding game-pack.json, or the file (docs/game-pack.md)")
@@ -2800,6 +2800,40 @@ def parser():
     return ap
 
 
+def _selected_stages(a):
+    stages = a.stages or [s for s in STAGES if s != "vpk" or a.arch == VITA_ARCH]
+    if "tools" in stages and len(stages) > 1:
+        sys.exit("the tools stage runs alone")
+    if "vpk" in stages and a.arch != VITA_ARCH:
+        sys.exit(f"the vpk stage is for --arch {VITA_ARCH}")
+    return stages
+
+
+ForwardedStages = namedtuple("ForwardedStages", "stages options")
+
+
+class _ForwardedArg(str):
+    # Mark individual occurrences, even when a stage and an option value are the same interned string.
+    is_stage = False
+
+
+def forwarded_stages(argv):
+    """Classify a port's build arguments after it checks reserved options and removes its own switches.
+
+    Include the target --arch if the wrapper sets it. stages includes build defaults, or is empty for
+    help/version. options retains the original option spellings and order for wrappers that split a build.
+    """
+    ap = parser(add_help=False)
+    ap.add_argument("-h", "--help", action="store_true")
+    args = list(map(_ForwardedArg, argv))
+    a = ap.parse_args(args)
+    for stage in a.stages:
+        stage.is_stage = True
+    options = [str(arg) for arg in args if not arg.is_stage and arg != "--"]
+    stages = [] if a.help or a.api_version else list(map(str, _selected_stages(a)))
+    return ForwardedStages(stages, options)
+
+
 def main(argv=None):
     global WORK
     a = parser().parse_args(argv)
@@ -2808,11 +2842,7 @@ def main(argv=None):
         return
     if a.work:
         WORK = Path(a.work).resolve()
-    stages = a.stages or [s for s in STAGES if s != "vpk" or a.arch == VITA_ARCH]
-    if "tools" in stages and len(stages) > 1:
-        sys.exit("the tools stage runs alone")
-    if "vpk" in stages and a.arch != VITA_ARCH:
-        sys.exit(f"the vpk stage is for --arch {VITA_ARCH}")
+    stages = _selected_stages(a)
     if a.vita_livearea and a.arch != VITA_ARCH:
         sys.exit(f"--vita-livearea is for --arch {VITA_ARCH}")
     if a.vita_trophy and a.arch != VITA_ARCH:

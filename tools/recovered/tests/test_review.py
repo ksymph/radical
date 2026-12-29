@@ -713,6 +713,53 @@ class Provenance(unittest.TestCase):
 class Options(unittest.TestCase):
     """build.py's options can't be abbreviated, so a port's wrapper that fixes --pack and --work knows every spelling."""
 
+    def test_forwarded_stages(self):
+        import build
+        pc = ["recover", "repair", "link", "il2cpp", "package"]
+        vita = ["--arch", "armv7"]
+        repeated = ["--preserve-list", "vpk", "--preserve-list=package", "--recovered", "link", "--recovered=repair"]
+        for argv, stages, options in (
+            ([], pc, []),
+            (["--"], pc, []),
+            (vita, pc + ["vpk"], vita),
+            (vita + ["--arch=x64", "--config=Release", *pc], pc, vita + ["--arch=x64", "--config=Release"]),
+            (["--", "recover"], ["recover"], []),
+            (["--schemas", "package", "recover"], ["recover"], ["--schemas", "package"]),
+            (["--schemas", "package", "package", "--game", "package"], ["package"],
+             ["--schemas", "package", "--game", "package"]),
+            (["--radical-exe=vpk", "--vita-no-lto", "tools"], ["tools"], ["--radical-exe=vpk", "--vita-no-lto"]),
+            (vita + repeated + ["--", "recover", "vpk"], ["recover", "vpk"], vita + repeated),
+            (["--help"], [], ["--help"]),
+            (vita + ["-h", "package"], [], vita + ["-h"]),
+            (vita + ["vpk", "--api-version"], [], vita + ["--api-version"]),
+        ):
+            with self.subTest(argv=argv), mock.patch("sys.stdout") as stdout:
+                original = argv.copy()
+                result = build.forwarded_stages(argv)
+                self.assertEqual(result.stages, stages)
+                self.assertEqual(result.options, options)
+                self.assertEqual(argv, original)
+                stdout.write.assert_not_called()
+
+    def test_forwarded_stages_uses_new_parser_options(self):
+        import build
+        ap = build.parser(add_help=False)
+        ap.add_argument("--new-path")
+        ap.add_argument("--new-flag", action="store_true")
+        opts = ["--new-path", "package", "--new-flag"]
+        with mock.patch.object(build, "parser", return_value=ap):
+            self.assertEqual(build.forwarded_stages(opts + ["recover"]), (["recover"], opts))
+
+    def test_forwarded_stages_rejects_invalid_arguments(self):
+        import build
+        for argv in (["--pa=x"], ["--wo", "x"], ["--", "--help"], ["--", "--pack=x"], ["--schemas"],
+                     ["--unknown", "recover"], ["--vita-jobs", "package"], ["--no-livearea"],
+                     ["--precompile-shaders", "--first-launch-shaders"], ["tools", "link"], ["vpk"]):
+            with self.subTest(argv=argv), mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as e:
+                    build.forwarded_stages(argv)
+                self.assertTrue(e.exception.code)
+
     def test_no_abbreviations(self):
         import build
         for argv in (["--pa", "x"], ["--wo", "x"], ["--pac=x"], ["--rewind-out", "x"], ["--recov", "Lib"]):

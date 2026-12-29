@@ -16,6 +16,25 @@ python -I tools/recovered/build.py --api-version
 - **Provenance & trust:** Every stage writes `provenance.json` (`link-provenance.json` for `link`) chained back to `recover`; downstream stages refuse tampered, mismatched, or cross-pack inputs. Build identity checks cannot be disabled. Radical is store-agnostic (legacy `game.steam_api` is rejected; ports stub store APIs via passes/replacements).
 - **Legacy PC `--backend il2cpp`:** Runs UnityLinker + `il2cpp.exe` (MSVC via Bee); compile errors resolve to single methods and gate only methods listed in `gate` (`Gate.cs`). Run `radical.exe` with paired `--game-assembly <dll>` and `--il2cpp-data <dir>` (plus optional `--plugins <dir>`). `tools/check_icall_names.py` checks bound icall names against a reference `GameAssembly.dll`; `tools/recovered/compare.py` compares non-Steam reference vs recovered runs.
 
+## Stage decisions in port wrappers
+
+Check the wrapper's reserved options first, then remove only its own switches. Keep `--` and include
+the target if the wrapper fixes it (e.g. `["--arch", "armv7", *forwarded]`).
+
+```python
+locate.radical_tools("recovered", exe=False)
+from build import forwarded_stages
+
+plan = forwarded_stages(forwarded)
+if "package" in plan.stages:
+    prepare_package()
+```
+
+`plan.stages` includes the target's defaults when no stage was given. Help and API version queries
+select no stages. Forward the original arguments for a single build. To split a build, append each
+pass's stages to `plan.options`, which omits positional stages and the separator while preserving
+option values, repetitions and spelling. Invalid arguments raise `SystemExit` as in the build CLI.
+
 ## API versions (`tools/api.json`)
 
 Ports check these keys via `tools/port_locate.py` before invoking Radical tools:
