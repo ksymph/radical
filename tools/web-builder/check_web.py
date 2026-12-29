@@ -39,7 +39,7 @@ def verify(path, title_id):
         print("VPK SHA-256", hashlib.file_digest(stream, "sha256").hexdigest())
 
 
-def exercise(page, url, game, output):
+def exercise(page, url, game, output, timeout=2400):
     # A real writable file in the browser's temporary profile replaces only the native dialog.
     page.add_init_script("""window.showSaveFilePicker = async ({suggestedName}) => {
         const root = await navigator.storage.getDirectory();
@@ -60,7 +60,7 @@ def exercise(page, url, game, output):
     start = time.monotonic()
     save_requested = False
     last = None
-    while time.monotonic() - start < 2400:
+    while time.monotonic() - start < timeout:
         page.wait_for_timeout(1000)
         if errors:
             raise RuntimeError(str(errors[0]))
@@ -90,7 +90,12 @@ def exercise(page, url, game, output):
     download.value.save_as(output)
 
 
-def check(site, game, channel=None, verify_port=None):
+class SiteServer(ThreadingHTTPServer):
+    # Multiple WASM workers load framework files in parallel.
+    request_queue_size = 256
+
+
+def check(site, game, channel=None, verify_port=None, *, timeout=2400):
     site, game = Path(site).resolve(), Path(game).resolve()
     manifest = json.loads((site / "web/base/base-manifest.json").read_text(encoding="utf-8"))
     if not game.is_dir():
@@ -99,12 +104,12 @@ def check(site, game, channel=None, verify_port=None):
 
     with tempfile.TemporaryDirectory(dir=site.parent) as tmp, sync_playwright() as pw:
         output = Path(tmp) / "test.vpk"
-        with ThreadingHTTPServer(("127.0.0.1", 0), partial(SiteHandler, directory=site)) as server:
+        with SiteServer(("127.0.0.1", 0), partial(SiteHandler, directory=site)) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
                 with pw.chromium.launch(channel=channel, headless=True) as browser:
-                    exercise(browser.new_page(), f"http://127.0.0.1:{server.server_port}/web/", game, output)
+                    exercise(browser.new_page(), f"http://127.0.0.1:{server.server_port}/web/", game, output, timeout)
             finally:
                 server.shutdown()
                 thread.join()
@@ -118,8 +123,9 @@ def main():
     parser.add_argument("--site", type=Path, required=True, help="fully staged site under work/")
     parser.add_argument("--game", type=Path, required=True)
     parser.add_argument("--channel", choices=("msedge", "chrome"), help="default to Playwright Chromium")
+    parser.add_argument("--timeout", type=int, default=2400, help="build timeout in seconds")
     args = parser.parse_args()
-    check(args.site, args.game, args.channel)
+    check(args.site, args.game, args.channel, timeout=args.timeout)
 
 
 if __name__ == "__main__":

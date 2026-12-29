@@ -35,13 +35,23 @@ export function browserWorkerCount({
   return recommendWorkerCount({ maxWorkers: 4, hardwareConcurrency, deviceMemory: deviceMemory || 8 });
 }
 
+// Each Clang worker keeps a copy of the precompiled header and its own
+// WASM heap. Large metadata units can take several minutes on a busy PC.
+export function browserCompileLimits(generatedH, cppFiles, hardware) {
+  const workers = browserWorkerCount(hardware);
+  const large = generatedH.byteLength >= (64 << 20) ||
+    Array.from(cppFiles.values()).some(unit => unit.byteLength >= (32 << 20));
+  return large ? { workerCount: Math.min(2, workers), compileTimeoutMs: 15 * 60000 }
+               : { workerCount: workers };
+}
+
 // The PCH and all of its consumers must use identical flags and C++ headers.
 export function compileInBrowser({
-  workerCount = browserWorkerCount(), extraCcFlags = ['-fpch-instantiate-templates'], ...build
+  workerCount = browserWorkerCount(), compileTimeoutMs, extraCcFlags = ['-fpch-instantiate-templates'], ...build
 }) {
   const { llvmModule, headers, generatedH, cxxVersion } = build;
   const compilePool = createBrowserCompilePool({
-    llvmModule, headers, generatedH, workerCount, cxxVersion, extraFlags: extraCcFlags,
+    llvmModule, headers, generatedH, workerCount, compileTimeoutMs, cxxVersion, extraFlags: extraCcFlags,
   });
   return buildVitaEboot({ ...build, compilePool, extraCcFlags });
 }
@@ -62,7 +72,7 @@ export async function compileTranslated({
     WebAssembly.compile(vecWasm),
   ]);
 
-  const workerCount = browserWorkerCount();
+  const { workerCount, compileTimeoutMs } = browserCompileLimits(generatedH, cppFiles);
   line(`Compiling for ARMv7 with ${workerCount} workers`);
   const res = await compileInBrowser({
     llvmModule,
@@ -72,6 +82,7 @@ export async function compileTranslated({
     generatedH,
     cppFiles,
     workerCount,
+    compileTimeoutMs,
     fselfOptions: { safe: true },
     onProgress: ({ stage, done, total, fraction, text }) => {
       if (stage !== 'compile' || !done || done % 32 === 0 || done === total) line(text);

@@ -50,6 +50,16 @@ Use `web_site.stage_assets` inside the port's temporary site directory. Supply a
 - `mono=True` adds the shared .NET loader and direct-Mono worker. `bindMonoWorker` accepts the framework path, source prefix, loader and optional .NET boot inventory validator. Ports can replace stages for Rewind, older Unity versions or custom data processing.
 - `browser_compile.js` shares archive limits by artifact type, LLVM verification, Clang pool setup and compiler flags. After releasing .NET, desktops reporting at least 8 GiB and eight logical CPUs use one worker per two CPUs up to eight. On smaller machines or when memory is unknown the cap is four, further limited by reported memory and CPUs.
 
+### IL2CPP games
+
+Import [BrowserIl2Cpp.targets](../tools/web-builder/aot/il2cpp/BrowserIl2Cpp.targets) into the port's .NET WebAssembly project. Set `RadicalRoot`, `Dn2CppRoot` and `RewindRoot` to pinned checkouts. Include the port's own repair rules and passes. With Rewind versions that expose linked imports and shared recovery caches, define `REWIND_LINKED_IMPORTS`.
+
+Stage `export_base.il2cpp_steps(pack)` as JSON with the replacement sources, gate list if present, Rewind signature file and verified compiler inputs. This uses the native pack's rule selection, passes, forbidden references and replacement bindings. Keep the selected game files and every generated assembly local.
+
+The port adapter calls `BrowserIl2Cpp.Recover` with the verified binary, metadata, Unity version and assembly selection. An empty selection recovers all non-BCL assemblies. A `replacedByPort` predicate may omit a body when a repair pass supplies its entire implementation. Use a Rewind pin with `REWIND_LINKED_IMPORTS` when the skipped method must also be excluded from callee and accessor analysis. Older pins skip only direct recovery. Check the replacement in the port tests. Rewind emits metadata shells for unselected assemblies. When splitting recovery across workers, keep each worker's recovered bodies and avoid overwriting them with another worker's shells. Stage engine modules and any port-specific inputs, then call `BrowserIl2Cpp.Build` with the deserialized steps and scene hints. Release the worker before compiling the generated C++.
+
+For SDKs with compact first-launch shader support, `cg_jobs.encode_launch_jobs` writes the v2 source table and cache aliases. Ports using older SDKs can keep `encode_cg_jobs` for v1.
+
 ### Using a custom translator
 
 Set `aot_module` to stage the port adapter alongside `dotnet_aot.mjs`. Call `loadDotnetAot(frameworkBaseUrl, invoke, options)` with the verified framework inventory and resource reader. The loader prepares the BCL and optional scene hints. In `invoke(context, inputs)`, write port inputs with `context.writeTree` and call the managed export. Return `{ rc }` or `{ rc, outputs: { key: path } }` for additional files needed by the data worker. The loader reads those files alongside `generated.h` and the C++ sources before removing the temporary directory.
@@ -71,7 +81,7 @@ python -m pip install playwright
 python -I tools/web-builder/check_web.py --site <port>/work/web-site --game "<game folder>" --channel msedge
 ```
 
-The check serves only the site over loopback, selects the local game folder and replaces the native save dialog with a temporary browser file handle. It verifies the saved ZIP, Vita executable header, title ID and LiveArea files, prints the package hash and removes the temporary output. It requires the same network access as the web builder. Use `--channel chrome` for Chrome, or install Playwright Chromium and omit the channel. No console is needed.
+The check serves only the site over loopback, selects the local game folder and replaces the native save dialog with a temporary browser file handle. It verifies the saved ZIP, Vita executable header, title ID and LiveArea files, prints the package hash and removes the temporary output. It requires the same network access as the web builder. Use `--channel chrome` for Chrome, or install Playwright Chromium and omit the channel. For large games, set `--timeout` to the build time limit in seconds. No console is needed.
 
 ## Pages and tests
 
