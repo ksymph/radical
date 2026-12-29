@@ -14,7 +14,7 @@ There is no editor or GUI. Radical is just the C++ runtime and build tooling.
 
 ## Why not just use Unity?
 
-- **PS Vita support beyond Unity 2018.2.** Radical reads shipped game data directly from *SUPERHOT* (Unity 2020.3), *Terminator 2D: NO FATE*, and *Rubinite* (both Unity 6). The *Mother Russia Bleeds* port [converts its Unity 5.3 data to Unity 6](https://github.com/xob0t/mrb-radical/blob/main/docs/converter.md) before Radical loads it. These ports compile game code with open toolchains and require neither the Unity editor nor the Sony SDK.
+- **PS Vita support beyond Unity 2018.2.** Radical reads shipped game data from Unity 2020.3 and Unity 6. The [game ports](#game-ports) compile game code with open toolchains and require neither the Unity editor nor the Sony SDK.
 - **Full control over the engine.** When a game hits a bottleneck or needs platform-specific work (precompiled shaders, texture packing, moving loading work off gameplay frames), you fix the engine itself, and every port benefits.
 - **Lower runtime overhead than Unity.** On the same PS Vita (444 MHz), synthetic microbenchmarks against Unity 2018.2 IL2CPP measure `Object == null` at **9 ns vs 310 ns**, `typeof(T)` at **38 ns vs ~13 µs**, `GetComponent<Camera>()` at **3.3 µs vs 13.5 µs**, and uncontended `lock` at **3.4 µs vs ~50 µs** ([`rubinite-radical#3`](https://github.com/xob0t/rubinite-radical/pull/3)). In like-for-like PC runs on the same shipped *Rubinite* (Unity 6) build, Radical uses **0.31–0.42×** of Unity's all-thread CPU time per frame and **26–50% less private memory** ([`rubinite-radical#161`](https://github.com/xob0t/rubinite-radical/pull/161)).
 - **Portable base.** Because the runtime is plain C++17 with `dn2cpp`, it isn't tied to Unity's supported export targets: PC and PS Vita work today, Switch is experimental, and other platforms can be added without waiting on Unity.
@@ -23,10 +23,14 @@ The trade-off is parity gaps: 2D is in a good state, 3D is still early, and new 
 
 ## Game ports
 
-- **[Mother Russia Bleeds](https://github.com/xob0t/mrb-radical)** ([Web VPK builder](https://xob0t.github.io/mrb-radical/)) — Full game playable end to end on PS Vita (all 34 story levels, Level 8-6, 10 Survival arenas, saves, native controls, LiveArea and 34 trophies) at 60 fps across all 46 playable scenes (59.9–60.0 fps median; only Level 7-3's heaviest boss wave briefly dips to ~50 fps).
-- **[Terminator 2D: NO FATE](https://github.com/xob0t/t2d-radical)** ([Web VPK builder](https://xob0t.github.io/t2d-radical/)) — Fully playable end to end (all 19 levels, saves, native controls, LiveArea and 33 trophies) at 60 fps on PS Vita.
-- **[Rubinite](https://github.com/xob0t/rubinite-radical)** ([Web VPK builder](https://xob0t.github.io/rubinite-radical/)) — Full game playable end to end on PS Vita (all 14 boss fights, saves, native controls, LiveArea and 39 trophies) at ~60 fps in most scenes, with brief dips in a few fights.
-- **[SUPERHOT](https://github.com/xob0t/superhot-radical)** ([Web VPK builder](https://xob0t.github.io/superhot-radical/)) — First 3D port, fully playable end to end on PS Vita (full campaign, challenges, Endless arenas, saves, native controls, LiveArea and 25 trophies) at native `960×544` with 60 fps menus and 30 fps across levels, with dips during the heaviest fights in the final level (`CORE`).
+These games are playable end to end on PS Vita. Follow each game's link for setup, performance and known limitations.
+
+| Port | What it uses | Build for PS Vita |
+| --- | --- | --- |
+| [Mother Russia Bleeds](https://github.com/xob0t/mrb-radical) | [Unity 5.3 data converted to Unity 6](https://github.com/xob0t/mrb-radical/blob/main/docs/converter.md) | [Web VPK builder](https://xob0t.github.io/mrb-radical/) |
+| [Terminator 2D: NO FATE](https://github.com/xob0t/t2d-radical) | Unity 6000.0.60f1, recovered IL from IL2CPP | [Web VPK builder](https://xob0t.github.io/t2d-radical/) |
+| [Rubinite](https://github.com/xob0t/rubinite-radical) | Unity 6000.3, direct Mono | [Web VPK builder](https://xob0t.github.io/rubinite-radical/) |
+| [SUPERHOT](https://github.com/xob0t/superhot-radical) | Unity 2020.3, direct Mono, Radical's first 3D port | [Web VPK builder](https://xob0t.github.io/superhot-radical/) |
 
 ### Community ports
 

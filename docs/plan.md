@@ -4,18 +4,13 @@ Radical is an open-source, Unity-compatible runtime for PS Vita and PC (Windows 
 
 ## Games proving the engine
 
-Radical stays generic; game-specific rules, compat replacements, shaders, input scripts, and packaging live in each port repo.
-
-1. **Mother Russia Bleeds** (`xob0t/mrb-radical`) — End-to-end playable on PS Vita (all 34 story levels, Level 8-6, 10 Survival arenas, saves, controls, LiveArea, 34 trophies) at 60 fps across all 46 playable scenes.
-2. **Terminator 2D: NO FATE (T2D)** (`xob0t/t2d-radical`) — Unity 6000.0.60f1 IL2CPP (recovered IL). Fully playable end-to-end (all 19 levels, saves, controls, LiveArea, 33 trophies) at 60 fps on PS Vita with `dn2cpp`.
-3. **Rubinite** (`xob0t/rubinite-radical`) — Unity 6000.3 direct-Mono. Fully playable on PS Vita (story, tutorial, church hub, all 14 boss fights, LiveArea, 39 trophies) at ~60 fps in most scenes (~2.2× Unity 2018.2's Vita player).
-4. **SUPERHOT** (`xob0t/superhot-radical`) — Unity 2020.3 direct-Mono, first 3D port. Fully playable end to end on PS Vita (campaign, challenges, Endless arenas, saves, controls, LiveArea, 25 trophies; 3D physics, Detour navigation, skinned meshes, cubemaps, QEM static mesh decimation, static-batch consolidation) at native `960×544` (60 fps menus, 30 fps across levels, with dips during the heaviest fights in `CORE`).
+The [game ports](../README.md#game-ports) exercise data conversion, IL2CPP recovery, direct Mono builds and 3D rendering. Each port maintains its own repair rules, compatibility replacements, shaders, input scripts and packaging. The [port workflow](port-workflow.md#start-from-a-similar-port) links to working examples.
 
 ## Current focus
 
 1. **3D parity & Vita budgets:** continue expanding 3D subsystem parity and frame-time / memory budgets across Physics3D, NavMesh, legacy deferred lighting/shadows, skinned meshes, and cubemaps.
 2. **2D/3D parity & Vita budgets:** Vita frame-time and memory optimization; uGUI/TMP layout and SDF edge cases; Physics2D joints / composite colliders; ParticleSystem collisions / trails; clean-room DXBC-to-Cg shader translation.
-3. **Shipped ports:** keep MRB, T2D, Rubinite, and SUPERHOT green under automated gates while polishing remaining Rubinite and SUPERHOT `CORE` dips.
+3. **Shipped ports:** keep registered games passing the [engine gate](gate.md) and use [port benchmarks](port-vita.md#measure-on-vita) to identify frame-time spikes.
 4. **Linux host:** headless engine, DXVK-native offscreen D3D11, and `--arch linux-x64` `GameAssembly.so` builds are landed ([linux.md](linux.md)); windowed desktop / Steam Deck host planned.
 
 ## Managed code
