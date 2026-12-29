@@ -6,6 +6,7 @@
 // In order:
 //
 //   device    review checks: the first scene's fence, damaged GXP cache entries, a 32-bit line strip
+//   depth     D16, D24S8 and D32F sampling, legacy prepass lighting and four shadow atlas viewports
 //   builtin-cg  Radical's built-in Cg programs (render/builtin_cg.cpp) compiled to GXP by SceShaccCg and checked
 //             as GXP (docs/vita-shaders.md). By default a few representative programs, in both stages, without
 //             keywords, with and without their HAS_ constants. The full sweep (every program under every keyword
@@ -996,11 +997,6 @@ void probe_stencil(gfx::Device* dev) {
                        "and stencil kept after a counted split, no depth target" + list);
 }
 
-// Hardware paletted textures (P4_ABGR and P8_ABGR) on GXM:
-// - NPOT odd-width P4_ABGR (15x7) with distinct odd/even pixels to prove nibble order (low=even x, high=odd x),
-//   8-byte strided row layout, and hardware Point filter forcing even when Bilinear is requested;
-// - NPOT odd-width P8_ABGR (17x9) linear strided;
-// - POT swizzled P8_ABGR (16x16) covering all 256 palette entries, both 1:1 and 2x2 Wrap::Repeat.
 void probe_depth_shadow(gfx::Device* dev) {
     const char* vs_src =
         "void main(float3 position : POSITION, out float4 o : POSITION) { o = float4(position, 1.0); }\n";
@@ -1010,14 +1006,19 @@ void probe_depth_shadow(gfx::Device* dev) {
         "    o = float4(p, 0.0, 1.0);\n"
         "    uv = p * float2(0.5, -0.5) + 0.5;\n"
         "}\n";
+    // On SGX543 a direct depth-to-grey copy can expose the low byte of the float (0.4f -> 205).
+    // Check both the depth and its complement so the shader has to use the sample numerically.
     const char* fs_sample_src =
         "uniform sampler2D depthTex;\n"
-        "float4 main(float2 uv : TEXCOORD0) : COLOR { return tex2D(depthTex, uv); }\n";
+        "float4 main(float2 uv : TEXCOORD0) : COLOR {\n"
+        "    float d = ((half4)tex2D(depthTex, uv)).x;\n"
+        "    return float4(d, 1.0 - d, 0.0, 1.0);\n"
+        "}\n";
     const char* fs_sample_f32_src =
         "uniform sampler2D depthTex;\n"
         "float4 main(float2 uv : TEXCOORD0) : COLOR {\n"
         "    float d = f1tex2D(depthTex, uv);\n"
-        "    return float4(d, d, d, 1.0);\n"
+        "    return float4(d, 1.0 - d, 0.0, 1.0);\n"
         "}\n";
     gfx::gxm::CompileResult cv, cf, sv, sf, sff;
     if (!gfx::gxm::compile(gfx::Stage::Vertex, vs_src, {}, cv) ||
@@ -1046,12 +1047,15 @@ void probe_depth_shadow(gfx::Device* dev) {
     constexpr float tri[6] = {-1, -1, -1, 3, 3, -1};
     auto tri_vb = dev->create_buffer(gfx::BufferKind::Vertex, sizeof tri, tri, gfx::BufferUsage::Static);
 
+    auto depth_matches = [](const uint8_t* pixel, int expected) {
+        return std::abs(int(pixel[0]) - expected) <= 3 && std::abs(int(pixel[1]) - (255 - expected)) <= 3;
+    };
     auto test_fmt = [&](const char* name, gfx::Format fmt, bool with_color) {
         gfx::TextureDesc dd{64, 64, 1, fmt, true};
         dd.sample_depth = true;
         auto ds = dev->create_texture(dd);
         if (!ds) {
-            RLOG("probe", "depth_shadow %s: create_texture FAILED", name);
+            check(false, std::string(name) + " depth texture creation");
             return;
         }
         dev->retain_depth(ds.get());
@@ -1082,7 +1086,7 @@ void probe_depth_shadow(gfx::Device* dev) {
 
         gfx::Texture* snap = dev->snapshot_depth(ds.get());
         if (!snap) {
-            RLOG("probe", "depth_shadow %s: snapshot_depth returned NULL", name);
+            check(false, std::string(name) + " depth snapshot");
             return;
         }
         dev->set_render_target(nullptr, nullptr);
@@ -1103,18 +1107,15 @@ void probe_depth_shadow(gfx::Device* dev) {
         sc.index_count = 3;
         dev->draw(sc);
         std::vector<uint8_t> px;
+        bool ok = false;
         if (dev->read_pixels(nullptr, 0, 0, 64, 64, px) && px.size() == 64 * 64 * 4) {
-            auto at = [&](int x, int y) {
-                size_t i = (size_t(y) * 64 + size_t(x)) * 4;
-                return std::tuple<int, int, int, int>(px[i], px[i + 1], px[i + 2], px[i + 3]);
-            };
-            auto [lr, lg, lb, la] = at(16, 32);
-            auto [rr, rg, rb, ra] = at(48, 32);
-            RLOG("probe", "depth_shadow %s: left(0.25)=(%d,%d,%d,%d) right(0.75)=(%d,%d,%d,%d)",
-                 name, lr, lg, lb, la, rr, rg, rb, ra);
-        } else {
-            RLOG("probe", "depth_shadow %s: read_pixels failed size=%zu", name, px.size());
+            const auto* left = &px[(32 * 64 + 16) * 4];
+            const auto* right = &px[(32 * 64 + 48) * 4];
+            RLOG("probe", "depth_shadow %s: left(64,191)=(%d,%d) right(191,64)=(%d,%d)",
+                 name, left[0], left[1], right[0], right[1]);
+            ok = depth_matches(left, 64) && depth_matches(right, 191);
         }
+        check(ok, std::string(name) + " depth sampling");
     };
     test_fmt("D24S8+color", gfx::Format::D24S8, true);
     test_fmt("D32F-depthonly", gfx::Format::D32F, false);
@@ -1360,15 +1361,16 @@ void probe_depth_shadow(gfx::Device* dev) {
                 sc.index_count = 3;
                 dev->draw(sc);
                 std::vector<uint8_t> px;
+                bool quads_ok = false;
                 if (dev->read_pixels(nullptr, 0, 0, 64, 64, px) && px.size() == 64 * 64 * 4) {
                     auto r_at = [&](int x, int y) { return int(px[(size_t(y) * 64 + size_t(x)) * 4]); };
                     const int tl = r_at(16, 16), tr = r_at(48, 16), bl = r_at(16, 48), br = r_at(48, 48);
                     RLOG("probe", "depth_shadow prepass-4quads: TL(128)=%d TR(255)=%d BL(128)=%d BR(255)=%d",
                          tl, tr, bl, br);
-                    const bool ok = std::abs(tl - 128) <= 3 && std::abs(tr - 255) <= 3 &&
-                                    std::abs(bl - 128) <= 3 && std::abs(br - 255) <= 3;
-                    check(ok, "legacy prepass 4-cascade directional shadows (TL/TR/BL/BR)");
+                    quads_ok = std::abs(tl - 128) <= 3 && std::abs(tr - 255) <= 3 &&
+                               std::abs(bl - 128) <= 3 && std::abs(br - 255) <= 3;
                 }
+                check(quads_ok, "legacy prepass 4-cascade directional shadows (TL/TR/BL/BR)");
             }
             // Verify split copy-normals and unshadowed fragment shaders compile, run, and match expected output.
             {
@@ -1420,7 +1422,7 @@ void probe_depth_shadow(gfx::Device* dev) {
                 }
                 check(unsh_ok, "legacy prepass unshadowed fragment shader");
             }
-            // Also test kLegacyShadowCasterVertexCg writing a quad into smap (D32F) with ortho gpu_projection!
+            // Draw a flat quad at a distinct depth in each D32F atlas viewport using the real caster shader.
             {
                 struct CasterConst {
                     Matrix4 object_to_world;
@@ -1445,10 +1447,12 @@ void probe_depth_shadow(gfx::Device* dev) {
                     gfx::gxm::compile(gfx::Stage::Fragment, gfx::gxm::kLegacyShadowDepthFragmentCg, {}, ccf)) {
                     auto cvp = dev->create_program(gfx::Stage::Vertex, ccv.gxp.data(), ccv.gxp.size(), &vlay);
                     auto cfp = dev->create_program(gfx::Stage::Fragment, ccf.gxp.data(), ccf.gxp.size());
+                    if (!cvp || !cfp) {
+                        check(false, "legacy shadow caster program creation");
+                        return;
+                    }
                     dev->set_render_target(nullptr, smap.get());
                     dev->clear(false, z0, true, 0.0f, false, 0);
-                    // Test 4 viewports (32x32 tiles) with kLegacyShadowCasterVertexCg!
-                    // Tile 0 (0,0,32,32): z=0.75; Tile 1 (32,0,32,32): z=0.25; Tile 2 (0,32,32,32): z=0.6; Tile 3 (32,32,32,32): z=0.4
                     const float zs[4] = {0.75f, 0.25f, 0.60f, 0.40f};
                     for (int t = 0; t < 4; ++t) {
                         dev->set_viewport({(t & 1) * 32, (t >> 1) * 32, 32, 32});
@@ -1503,15 +1507,21 @@ void probe_depth_shadow(gfx::Device* dev) {
                     sc.index_count = 3;
                     dev->draw(sc);
                     std::vector<uint8_t> px;
+                    bool ok = false;
                     if (dev->read_pixels(nullptr, 0, 0, 64, 64, px) && px.size() == 64 * 64 * 4) {
-                        auto r_at = [&](int x, int y) { return int(px[(size_t(y) * 64 + size_t(x)) * 4]); };
-                        const int t0 = r_at(16, 16), t1 = r_at(48, 16), t2 = r_at(16, 48), t3 = r_at(48, 48);
-                        RLOG("probe", "depth_shadow caster-4vp: t0(191)=%d t1(64)=%d t2(153)=%d t3(102)=%d",
-                             t0, t1, t2, t3);
-                        check(std::abs(t0 - 191) <= 3 && std::abs(t1 - 64) <= 3 && std::abs(t2 - 153) <= 3 &&
-                                  std::abs(t3 - 102) <= 3,
-                              "legacy shadow caster 4-viewport atlas writes");
+                        ok = true;
+                        for (int t = 0; t < 4; ++t) {
+                            const int x = 16 + (t & 1) * 32, y = 16 + (t >> 1) * 32;
+                            const auto* pixel = &px[(y * 64 + x) * 4];
+                            const int expected = int(zs[t] * 255.0f + 0.5f);
+                            RLOG("probe", "depth_shadow caster-4vp tile %d: expected (%d,%d), got (%d,%d)",
+                                 t, expected, 255 - expected, pixel[0], pixel[1]);
+                            if (!depth_matches(pixel, expected)) ok = false;
+                        }
                     }
+                    check(ok, "legacy shadow caster 4-viewport atlas writes");
+                } else {
+                    check(false, "legacy shadow caster shader compilation: " + ccv.log + " " + ccf.log);
                 }
             }
         }
@@ -1519,6 +1529,11 @@ void probe_depth_shadow(gfx::Device* dev) {
     dev->set_render_target(nullptr, nullptr);
 }
 
+// Hardware paletted textures (P4_ABGR and P8_ABGR) on GXM:
+// - NPOT odd-width P4_ABGR (15x7) with distinct odd/even pixels to prove nibble order (low=even x, high=odd x),
+//   8-byte strided row layout, and hardware Point filter forcing even when Bilinear is requested;
+// - NPOT odd-width P8_ABGR (17x9) linear strided;
+// - POT swizzled P8_ABGR (16x16) covering all 256 palette entries, both 1:1 and 2x2 Wrap::Repeat.
 void probe_paletted(gfx::Device* dev) {
     const char* vs_src =
         "void main(float2 position : POSITION, float2 uv : TEXCOORD0, out float4 o : POSITION, out float2 o_uv : TEXCOORD0) {\n"
