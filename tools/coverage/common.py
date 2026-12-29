@@ -107,7 +107,9 @@ def verified_dn2cpp_assembly(game, pack, package, *, pack_env=None):
         checked = pipeline.check_game(game, loaded)
     except (pipeline.packs.PackError, pipeline.Refused) as err:
         sys.exit(str(err))
-    dll = Path(package) / "GameAssembly.dll"
+    dll = Path(package) / "GameAssembly.so"
+    if not dll.is_file():
+        dll = Path(package) / "GameAssembly.dll"
     info_path = dll.with_name("build-info.json")
     if not info_path.is_file() or not dll.is_file():
         sys.exit("Run port.py build first")
