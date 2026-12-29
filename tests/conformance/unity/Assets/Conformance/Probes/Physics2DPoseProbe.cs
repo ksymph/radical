@@ -31,6 +31,10 @@ namespace RadicalConformance
         // Move both ends perpendicular to the spring, keeping its length constant.
         static void Sample(float start, float end, float lane, bool vertical)
         {
+            Conf.Begin("sample");
+            Conf.Add("axis", vertical ? "y" : "x");
+            Conf.Add("start", Conf.F(start));
+            Conf.End();
             var a = Body(vertical ? new Vector2(lane, start) : new Vector2(start, lane));
             var b = Body(a.position + (vertical ? Vector2.right : Vector2.up));
             var joint = a.gameObject.AddComponent<SpringJoint2D>();
@@ -69,6 +73,7 @@ namespace RadicalConformance
 
         protected override void Step()
         {
+            if (Frame != 0) return;
             Physics2D.simulationMode = SimulationMode2D.Script;
             Physics2D.autoSyncTransforms = false;
             Sample(3.24f, 3.23999667f, 10f, false);
