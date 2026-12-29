@@ -735,6 +735,111 @@ namespace RadicalBridgeTest
         // A value type's instance method through il2cpp_runtime_invoke (Counter below).
         public static int CounterProbe() { var c = new Counter(); int d = 1; c.Add(ref d); return c.Total; }
 
+        // Deterministic Unity Mono/IL2CPP GetLegacyNonRandomizedHashCode regression probe:
+        // verifies exact 32-bit DJB2-pair hashes over UTF-16 code units across empty, single,
+        // even, odd, non-ASCII, virtual object dispatch, StringComparer.Ordinal, default
+        // Dictionary<string, int>, and preserved OrdinalIgnoreCase behaviour.
+        private static int ReferenceLegacyStringHash(string s)
+        {
+            uint h1 = 5381u;
+            uint h2 = 5381u;
+            for (int i = 0; i < s.Length; i += 2)
+            {
+                h1 = ((h1 << 5) + h1) ^ (ushort)s[i];
+                if (i + 1 < s.Length)
+                    h2 = ((h2 << 5) + h2) ^ (ushort)s[i + 1];
+            }
+            return unchecked((int)(h1 + (h2 * 1566083941u)));
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static int HashOfString(string s) { return s.GetHashCode(); }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public static int HashOfObject(object o) { return o.GetHashCode(); }
+
+        public static int StringHashCodeProbe()
+        {
+            // Addressables 2.x ContentCatalogData.kMagic == "ContentCatalogData".GetHashCode().
+            const int kCatalogMagic = 0x0DE38942;
+            if ("ContentCatalogData".GetHashCode() != kCatalogMagic) return 1;
+            string dynCatalog = new string("ContentCatalogData".ToCharArray());
+            if (dynCatalog.GetHashCode() != kCatalogMagic) return 2;
+            if (HashOfObject((object)"ContentCatalogData") != kCatalogMagic) return 3;
+            if (HashOfObject((object)dynCatalog) != kCatalogMagic) return 4;
+
+            // Empty, single-char, even, odd, and non-ASCII UTF-16 (including high 0xFFFF unit).
+            string[] samples = new[]
+            {
+                "",
+                "A",
+                "ab",
+                "abc",
+                "abcd",
+                "\u00E9\u3042",
+                "\u00E9\u3042\uFFFF",
+                "ContentCatalogData",
+            };
+            int[] expected = new[]
+            {
+                0x162A16FE,
+                0x162CB7DD,
+                0x412F7A47,
+                0x418632AA,
+                unchecked((int)0x9CCE0216),
+                0x521DF66F,
+                0x5274E256,
+                kCatalogMagic,
+            };
+
+            for (int i = 0; i < samples.Length; i++)
+            {
+                string s = samples[i];
+                int want = expected[i];
+                if (ReferenceLegacyStringHash(s) != want) return 10 + i;
+                if (s.GetHashCode() != want) return 20 + i;
+                if (HashOfString(s) != want) return 30 + i;
+                if (HashOfObject((object)s) != want) return 40 + i;
+                string copy = new string(s.ToCharArray());
+                if (copy.GetHashCode() != want) return 50 + i;
+                if (HashOfObject((object)copy) != want) return 60 + i;
+                if (StringComparer.Ordinal.GetHashCode(copy) != want) return 70 + i;
+                if (StringComparer.Ordinal.GetHashCode((object)copy) != want) return 80 + i;
+                if (EqualityComparer<string>.Default.GetHashCode(copy) != want) return 90 + i;
+            }
+
+            if (EqualityComparer<string>.Default.GetHashCode(null) != 0) return 100;
+
+            // Dictionary<string, int> with default comparer and explicit StringComparer.Ordinal.
+            var dictDefault = new Dictionary<string, int>();
+            var dictOrdinal = new Dictionary<string, int>(StringComparer.Ordinal);
+            for (int i = 0; i < samples.Length; i++)
+            {
+                dictDefault[samples[i]] = 100 + i;
+                dictOrdinal[samples[i]] = 200 + i;
+            }
+            for (int i = 0; i < samples.Length; i++)
+            {
+                string probe = new string(samples[i].ToCharArray());
+                int v1, v2;
+                if (!dictDefault.TryGetValue(probe, out v1) || v1 != 100 + i) return 110 + i;
+                if (!dictOrdinal.TryGetValue(probe, out v2) || v2 != 200 + i) return 120 + i;
+            }
+            if (dictDefault.ContainsKey("contentcatalogdata")) return 130;
+            if (dictOrdinal.ContainsKey("contentcatalogdata")) return 131;
+
+            // OrdinalIgnoreCase remains self-consistent with EqualsIgnoreCase.
+            var dictOic = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            dictOic["ContentCatalogData"] = 77;
+            int vOic;
+            if (!dictOic.TryGetValue("contentcatalogdata", out vOic) || vOic != 77) return 140;
+            if (!dictOic.TryGetValue("CONTENTCATALOGDATA", out vOic) || vOic != 77) return 141;
+            if (StringComparer.OrdinalIgnoreCase.GetHashCode("ContentCatalogData") !=
+                StringComparer.OrdinalIgnoreCase.GetHashCode("contentcatalogdata")) return 142;
+
+            return 0;
+        }
+
         // Coroutine / enumerator probes for direct_bool0, direct_obj0, compiler iterators,
         // boxed struct enumerators, and lazy .cctor promotion.
         public static IEnumerator MakeDirectEnumerator(int limit, int throwOnStep, bool throwCurrent)

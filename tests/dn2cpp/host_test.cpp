@@ -606,6 +606,41 @@ int main(int argc, char** argv) {
               "C:data\\radical\\saves\\slot0.sav|T|T|T|F",
           ("PathProbe matches .NET: " + g_last_report).c_str());
 
+    // 8d. Deterministic Unity Mono/IL2CPP String.GetHashCode() (GetLegacyNonRandomizedHashCode):
+    // exact 0x0DE38942 for "ContentCatalogData", empty/single/even/odd/non-ASCII vectors, virtual
+    // object dispatch, StringComparer.Ordinal, Dictionary lookups, and native il2cpp_string_new round-trip.
+    {
+        const MethodInfo* sh_probe = il2cpp::il2cpp_class_get_method_from_name(game_cls, "StringHashCodeProbe", 0);
+        const MethodInfo* hash_str_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "HashOfString", 1);
+        const MethodInfo* hash_obj_m = il2cpp::il2cpp_class_get_method_from_name(game_cls, "HashOfObject", 1);
+        CHECK(sh_probe != nullptr && hash_str_m != nullptr && hash_obj_m != nullptr,
+              "found StringHashCodeProbe, HashOfString, HashOfObject");
+        exc = nullptr;
+        Il2CppObject* sh_box = il2cpp::il2cpp_runtime_invoke(sh_probe, nullptr, nullptr, &exc);
+        if (exc != nullptr) {
+            char sh_buf[512] = {0};
+            il2cpp::il2cpp_format_exception(exc, sh_buf, sizeof(sh_buf));
+            std::fprintf(stderr, "StringHashCodeProbe threw: %s\n", sh_buf);
+        }
+        CHECK(exc == nullptr && sh_box != nullptr, "StringHashCodeProbe threw no exception");
+        int32_t sh_rc = *static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(sh_box));
+        if (sh_rc != 0) std::fprintf(stderr, "StringHashCodeProbe failed at check code %d\n", sh_rc);
+        CHECK(sh_rc == 0, "StringHashCodeProbe returned 0");
+
+        Il2CppString* native_cat = il2cpp::il2cpp_string_new("ContentCatalogData");
+        void* h_args[1] = {native_cat};
+        Il2CppObject* h_str_box = il2cpp::il2cpp_runtime_invoke(hash_str_m, nullptr, h_args, &exc);
+        CHECK(exc == nullptr && h_str_box != nullptr, "HashOfString(il2cpp_string_new) succeeded");
+        CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(h_str_box)) == 0x0DE38942,
+              "HashOfString(\"ContentCatalogData\") == 0x0DE38942");
+
+        Il2CppObject* h_obj_box = il2cpp::il2cpp_runtime_invoke(hash_obj_m, nullptr, h_args, &exc);
+        CHECK(exc == nullptr && h_obj_box != nullptr, "HashOfObject(il2cpp_string_new) succeeded");
+        CHECK(*static_cast<int32_t*>(il2cpp::il2cpp_object_unbox(h_obj_box)) == 0x0DE38942,
+              "HashOfObject(\"ContentCatalogData\") == 0x0DE38942");
+        std::printf("Unity String.GetHashCode() parity checks OK\n");
+    }
+
     // 9. Static fields and [ThreadStatic] fields via il2cpp_field_static_get_value.
     FieldInfo* seed_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticSeed");
     FieldInfo* tag_f = il2cpp::il2cpp_class_get_field_from_name(game_cls, "StaticTag");
