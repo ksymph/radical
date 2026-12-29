@@ -3,8 +3,12 @@
 if(NOT CMAKE_SCRIPT_MODE_FILE)
   set(_times_cmd "${CMAKE_COMMAND}" "-DTIMES=${RADICAL_BUILD_TIMES_FILE}" "-DCHECKOUT=${CMAKE_SOURCE_DIR}"
       "-DBUILD_DIR=${CMAKE_BINARY_DIR}" "-DCCACHE=${RADICAL_CCACHE_USED}")
+  # This step also runs on no-ops. Let Ninja's shell absorb a failed snapshot without spawning a
+  # second CMake process on the success path.
   add_custom_target(radical_build_start
-    COMMAND ${_times_cmd} -DTARGET=start -P "${CMAKE_CURRENT_LIST_FILE}" VERBATIM)
+    COMMAND ${_times_cmd} -DTARGET=start -DRADICAL_BUILD_TIMES_CHILD=1 -P "${CMAKE_CURRENT_LIST_FILE}"
+            || "${CMAKE_COMMAND}" -E true
+    COMMENT "Recording build start" VERBATIM)
 
   # Ninja order-only dependencies run once even for a parallel build, without making any objects dirty.
   # Include libraries and subdirectories: their compiles can start before the executable's own sources.
@@ -41,7 +45,7 @@ if(NOT CMAKE_SCRIPT_MODE_FILE)
   return()
 endif()
 
-# Keep all log and state I/O in a child so errors never fail the build.
+# Run reports in a child so errors or a stalled shared log never fail the build.
 if(NOT DEFINED RADICAL_BUILD_TIMES_CHILD)
   execute_process(COMMAND "${CMAKE_COMMAND}" -DRADICAL_BUILD_TIMES_CHILD=1 "-DTIMES=${TIMES}" "-DCHECKOUT=${CHECKOUT}"
                           "-DBUILD_DIR=${BUILD_DIR}" "-DCCACHE=${CCACHE}" "-DTARGET=${TARGET}" -P "${CMAKE_CURRENT_LIST_FILE}"

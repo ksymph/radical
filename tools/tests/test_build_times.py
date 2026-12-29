@@ -115,3 +115,8 @@ include("{SCRIPT.as_posix()}")
             times.mkdir()  # a broken log destination must not break linking
             main.touch()
             run("cmake", "--build", build)
+            state = build / "build-times.state"
+            state.unlink()
+            state.mkdir()  # a failed start snapshot must also leave the build usable
+            main.touch()
+            run("cmake", "--build", build, "--target", "radical")
