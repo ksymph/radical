@@ -313,6 +313,82 @@ void pooled_file_system() {
     }
 }
 
+// PC default_file_system() pools descriptors so opening >512 files simultaneously never hits Windows MSVCRT EMFILE.
+void default_fs_many_open_files() {
+    namespace fsys = std::filesystem;
+    constexpr int kNumFiles = 600;
+    constexpr size_t kFileSize = 64;
+    radical::test::TempDir tmp("radical_default_fs_many_");
+    const fsys::path dir = tmp.path();
+
+    std::vector<std::string> paths;
+    paths.reserve(kNumFiles);
+    for (int i = 0; i < kNumFiles; ++i) {
+        std::string p = (dir / ("b_" + std::to_string(i) + ".bundle")).string();
+        std::FILE* f = std::fopen(p.c_str(), "wb");
+        if (!f) {
+            expect(false, "created temp file for default_fs_many_open_files");
+            return;
+        }
+        uint8_t buf[kFileSize];
+        for (size_t k = 0; k < kFileSize; ++k) buf[k] = static_cast<uint8_t>((i * 73 + int(k) * 19 + 5) & 0xFF);
+        std::fwrite(buf, 1, kFileSize, f);
+        std::fclose(f);
+        paths.push_back(std::move(p));
+    }
+
+    radical::serialize::IFileSystem& dfs = radical::serialize::default_file_system();
+    radical::serialize::PooledFileSystem* pfs = radical::serialize::pooled_file_system();
+    expect(pfs != nullptr, "default_file_system() initializes PooledFileSystem on PC");
+
+    std::vector<std::unique_ptr<radical::serialize::IFile>> open_files;
+    open_files.reserve(kNumFiles);
+    bool all_opened = true;
+    for (int i = 0; i < kNumFiles; ++i) {
+        auto f = dfs.open(paths[size_t(i)]);
+        if (!f || f->size() != kFileSize) {
+            all_opened = false;
+            break;
+        }
+        open_files.push_back(std::move(f));
+    }
+    expect(all_opened && open_files.size() == size_t(kNumFiles),
+           "600 simultaneous default_file_system() opens succeed past Windows 512-fd limit");
+    if (pfs) {
+        expect(pfs->pool().open_count() <= pfs->pool().cap(),
+               "default_file_system() keeps live descriptors within pool cap");
+    }
+
+    // Read back early (evicted & transparently reopened) and late files while all 600 handles stay alive.
+    bool all_bytes_ok = true;
+    const int order[] = {0, 1, 2, 100, 255, 256, 400, 599, 0, 50, 512, 598};
+    for (int idx : order) {
+        uint8_t got[kFileSize] = {};
+        if (!open_files[size_t(idx)]->read(0, got, kFileSize)) {
+            all_bytes_ok = false;
+            break;
+        }
+        for (size_t k = 0; k < kFileSize; ++k) {
+            const uint8_t want = static_cast<uint8_t>((idx * 73 + int(k) * 19 + 5) & 0xFF);
+            if (got[k] != want) {
+                all_bytes_ok = false;
+                break;
+            }
+        }
+        if (!all_bytes_ok) break;
+    }
+    expect(all_bytes_ok, "early (evicted & reopened) and late files return exact bytes");
+    if (pfs && pfs->pool().cap() < size_t(kNumFiles)) {
+        const FdPool::Stats st = pfs->pool().stats();
+        expect(st.evictions > 0 && st.reopens > 0, "default_file_system() evicted and reopened descriptors");
+    }
+
+    open_files.clear();
+    if (pfs) {
+        expect(pfs->pool().open_count() == 0, "closing all 600 handles releases every pooled descriptor");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -322,6 +398,7 @@ int main() {
         {"emfile_recovers", emfile_recovers}, {"external_and_shed", external_and_shed},
         {"threads_open_once", threads_open_once}, {"threads_many_files", threads_many_files},
         {"pooled_file_system", pooled_file_system},
+        {"default_fs_many_open_files", default_fs_many_open_files},
     };
     for (const auto& t : tests) {
         std::printf("%s\n", t.first);

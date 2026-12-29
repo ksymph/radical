@@ -10,11 +10,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -1587,6 +1589,288 @@ void test_bundle_coalesced_read_ahead_and_self_cached() {
     }
 }
 
+void test_large_uncompressed_and_mixed_unityfs_bundle() {
+    auto pattern_byte = [](uint64_t pos) -> uint8_t {
+        uint64_t x = pos ^ (pos >> 13) ^ (pos >> 27);
+        return static_cast<uint8_t>((x * 131u + 17u) & 0xFFu);
+    };
+
+    // Procedural IFile representing a format-7 UnityFS bundle with a single large uncompressed block
+    // computed on the fly, so an 80 MiB bundle uses < 1 KiB of RAM and runs in milliseconds.
+    struct VirtualUncompressedBundleFile : public IFile {
+        std::vector<uint8_t> prefix;
+        uint64_t block_size = 0;
+        std::function<uint8_t(uint64_t)> gen;
+        mutable size_t read_calls = 0;
+
+        VirtualUncompressedBundleFile(uint32_t blk_size, std::function<uint8_t(uint64_t)> fn)
+            : block_size(blk_size), gen(std::move(fn)) {
+            ByteWriter info(true);
+            uint8_t z16[16] = {};
+            info.raw(z16, 16);
+            info.i32(1);  // 1 block
+            info.u32(blk_size);
+            info.u32(blk_size);
+            info.u16(0);  // uncompressed
+            info.i32(1);  // 1 entry
+            info.u64(0);
+            info.u64(blk_size);
+            info.u32(0);
+            info.cstr("CAB-large/huge.resS");
+
+            ByteWriter hdr(true);
+            hdr.cstr("UnityFS");
+            hdr.u32(7);
+            hdr.cstr("5.x.x");
+            hdr.cstr("6000.0.60f1");
+            const size_t total_pos = hdr.buf.size();
+            hdr.u64(0);
+            hdr.u32(static_cast<uint32_t>(info.buf.size()));
+            hdr.u32(static_cast<uint32_t>(info.buf.size()));
+            hdr.u32(0x40u | 0x200u);  // uncompressed blocks info, combined, kPaddingAtStart
+            hdr.align(16);
+            hdr.raw(info.buf.data(), info.buf.size());
+            hdr.align(16);
+
+            const uint64_t total = hdr.buf.size() + block_size;
+            for (int i = 0; i < 8; ++i) hdr.buf[total_pos + i] = static_cast<uint8_t>(total >> (56 - i * 8));
+            prefix = std::move(hdr.buf);
+        }
+
+        uint64_t size() const override { return prefix.size() + block_size; }
+        bool concurrent_reads() const override { return true; }
+        bool read(uint64_t offset, void* dst, size_t len) override {
+            const uint64_t total = size();
+            if (offset > total || len > total - offset) return false;
+            read_calls++;
+            auto* out = static_cast<uint8_t*>(dst);
+            if (offset < prefix.size()) {
+                const size_t take = static_cast<size_t>(std::min<uint64_t>(len, prefix.size() - offset));
+                std::memcpy(out, prefix.data() + offset, take);
+                out += take;
+                offset += take;
+                len -= take;
+            }
+            if (len > 0) {
+                const uint64_t base = offset - prefix.size();
+                for (size_t i = 0; i < len; ++i) out[i] = gen(base + i);
+            }
+            return true;
+        }
+    };
+
+    // 1. 80 MiB (> 64 MiB) single uncompressed block: opens cleanly, reads accurately at start/middle/end,
+    //    and bypasses cache_lru_ and packed_ completely (zero RAM overhead).
+    {
+        constexpr uint32_t kLargeSize = 80u << 20;
+        auto vfile = std::make_shared<VirtualUncompressedBundleFile>(kLargeSize, pattern_byte);
+        std::string err;
+        auto bundle = Bundle::open(vfile, &err);
+        expect(bundle != nullptr, "80 MiB uncompressed UnityFS bundle opens cleanly (" + err + ")");
+        if (bundle) {
+            expect_eq(bundle->stream_size(), uint64_t(kLargeSize), "80 MiB bundle stream_size");
+            expect_eq(bundle->blocks().size(), size_t(1), "80 MiB bundle has 1 block");
+
+            auto entry = bundle->open_entry(*bundle->find_entry("CAB-large/huge.resS"));
+            expect(entry != nullptr && entry->size() == kLargeSize, "80 MiB bundle entry opened");
+
+            const uint64_t offsets[] = {0, (40u << 20) + 123, uint64_t(kLargeSize) - 4096};
+            std::vector<uint8_t> buf(4096);
+            bool all_match = true;
+            for (uint64_t off : offsets) {
+                if (!bundle->read_stream(off, buf.data(), buf.size())) { all_match = false; break; }
+                for (size_t i = 0; i < buf.size(); ++i) {
+                    if (buf[i] != pattern_byte(off + i)) { all_match = false; break; }
+                }
+                if (!all_match) break;
+                std::fill(buf.begin(), buf.end(), 0);
+                if (!entry || !entry->read(off, buf.data(), buf.size())) { all_match = false; break; }
+                for (size_t i = 0; i < buf.size(); ++i) {
+                    if (buf[i] != pattern_byte(off + i)) { all_match = false; break; }
+                }
+                if (!all_match) break;
+            }
+            expect(all_match, "80 MiB uncompressed bundle start/middle/end slices match byte-for-byte");
+            expect_eq(bundle->cached_blocks(), size_t(0), "80 MiB uncompressed reads keep cached_blocks() == 0");
+            expect_eq(bundle->cache_bytes(), size_t(0), "80 MiB uncompressed reads keep cache_bytes() == 0");
+            expect(bundle->memory_bytes().requested < (1u << 20),
+                   "80 MiB uncompressed bundle memory footprint stays < 1 MiB (no packed_ or LRU allocation)");
+        }
+    }
+
+    // 2. compute_uncompressed_crc32() on a multi-megabyte uncompressed block matches IEEE 802.3 CRC32
+    //    while keeping cached_blocks() == 0.
+    {
+        constexpr uint32_t kCrcSize = (4u << 20) + 137u;
+        auto vfile = std::make_shared<VirtualUncompressedBundleFile>(kCrcSize, pattern_byte);
+        std::string err;
+        auto bundle = Bundle::open(vfile, &err);
+        expect(bundle != nullptr, "4 MiB uncompressed bundle opens for CRC32 test");
+        if (bundle) {
+            uint32_t table[256];
+            for (uint32_t i = 0; i < 256; ++i) {
+                uint32_t c = i;
+                for (int b = 0; b < 8; ++b) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+                table[i] = c;
+            }
+            uint32_t expected_crc = 0xFFFFFFFFu;
+            for (uint64_t pos = 0; pos < kCrcSize; ++pos) {
+                expected_crc = table[(expected_crc ^ pattern_byte(pos)) & 0xFFu] ^ (expected_crc >> 8);
+            }
+            expected_crc ^= 0xFFFFFFFFu;
+
+            uint32_t actual_crc = 0;
+            expect(bundle->compute_uncompressed_crc32(actual_crc), "compute_uncompressed_crc32 succeeds");
+            expect_eq(actual_crc, expected_crc, "compute_uncompressed_crc32 matches exact IEEE 802.3 CRC32");
+            expect_eq(bundle->cached_blocks(), size_t(0), "CRC32 over uncompressed block keeps cached_blocks() == 0");
+            expect_eq(bundle->cache_bytes(), size_t(0), "CRC32 over uncompressed block keeps cache_bytes() == 0");
+        }
+    }
+
+    // 3. Mixed LZ4 + uncompressed + LZ4 blocks: reads across boundaries succeed, only compressed blocks
+    //    enter cache_lru_, and compressed read-ahead / coalescing never pulls an uncompressed neighbor in.
+    {
+        constexpr size_t kLz4Size = 32u << 10;
+        constexpr size_t kRawSize = 64u << 10;
+        std::vector<uint8_t> b0(kLz4Size), b1(kRawSize), b2(kLz4Size);
+        for (size_t i = 0; i < b0.size(); ++i) b0[i] = static_cast<uint8_t>((i * 11u + 3u) & 0xFFu);
+        for (size_t i = 0; i < b1.size(); ++i) b1[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+        for (size_t i = 0; i < b2.size(); ++i) b2[i] = static_cast<uint8_t>((i * 47u + 13u) & 0xFFu);
+
+        std::vector<uint8_t> expected;
+        expected.reserve(b0.size() + b1.size() + b2.size());
+        expected.insert(expected.end(), b0.begin(), b0.end());
+        expected.insert(expected.end(), b1.begin(), b1.end());
+        expected.insert(expected.end(), b2.begin(), b2.end());
+
+        std::vector<uint8_t> c0 = lz4_compress_block(b0.data(), b0.size());
+        std::vector<uint8_t> c2 = lz4_compress_block(b2.data(), b2.size());
+
+        ByteWriter info(true);
+        uint8_t z16[16] = {};
+        info.raw(z16, 16);
+        info.i32(3);
+        info.u32(static_cast<uint32_t>(b0.size())); info.u32(static_cast<uint32_t>(c0.size())); info.u16(2);  // LZ4
+        info.u32(static_cast<uint32_t>(b1.size())); info.u32(static_cast<uint32_t>(b1.size())); info.u16(0);  // Raw
+        info.u32(static_cast<uint32_t>(b2.size())); info.u32(static_cast<uint32_t>(c2.size())); info.u16(2);  // LZ4
+        info.i32(1);
+        info.u64(0); info.u64(expected.size()); info.u32(0); info.cstr("CAB-mixed/all.bin");
+
+        std::vector<uint8_t> packed_info = lz4_compress_block(info.buf.data(), info.buf.size());
+        ByteWriter out(true);
+        out.cstr("UnityFS");
+        out.u32(7);
+        out.cstr("5.x.x");
+        out.cstr("6000.0.60f1");
+        const size_t total_pos = out.buf.size();
+        out.u64(0);
+        out.u32(static_cast<uint32_t>(packed_info.size()));
+        out.u32(static_cast<uint32_t>(info.buf.size()));
+        out.u32(2u | 0x40u | 0x200u);
+        out.align(16);
+        out.raw(packed_info.data(), packed_info.size());
+        out.align(16);
+        out.raw(c0.data(), c0.size());
+        out.raw(b1.data(), b1.size());
+        out.raw(c2.data(), c2.size());
+        const uint64_t total = out.buf.size();
+        for (int i = 0; i < 8; ++i) out.buf[total_pos + i] = static_cast<uint8_t>(total >> (56 - i * 8));
+
+        std::string err;
+        auto bundle = Bundle::open(std::make_shared<MemoryFile>(out.buf), &err);
+        expect(bundle != nullptr, "mixed LZ4+uncompressed+LZ4 bundle opens cleanly (" + err + ")");
+        if (bundle) {
+            // Large budget enables both demand coalescing and speculative read-ahead.
+            bundle->set_cache_budget(16u << 20);
+
+            // Reading across Block 0 (LZ4) -> Block 1 (uncompressed) must NOT coalesce Block 1 into cache_lru_.
+            std::vector<uint8_t> span01(kLz4Size + kRawSize);
+            expect(bundle->read_stream(0, span01.data(), span01.size()) &&
+                       std::memcmp(span01.data(), expected.data(), span01.size()) == 0,
+                   "mixed bundle read spanning LZ4 -> uncompressed matches byte-for-byte");
+            expect_eq(bundle->cached_blocks(), size_t(1),
+                      "mixed bundle: compressed coalescing stopped before uncompressed neighbor (cached_blocks == 1)");
+            expect_eq(bundle->cache_bytes(), kLz4Size,
+                      "mixed bundle: cache_bytes equals only Block 0 LZ4 size");
+
+            // Reading across all 3 blocks caches only Block 0 and Block 2 (never uncompressed Block 1).
+            std::vector<uint8_t> got(expected.size());
+            expect(bundle->read_stream(0, got.data(), got.size()) && got == expected,
+                   "mixed bundle full cross-boundary read matches byte-for-byte");
+            expect_eq(bundle->cached_blocks(), size_t(2),
+                      "mixed bundle: only the 2 compressed blocks are in cache_lru_");
+            expect_eq(bundle->cache_bytes(), 2 * kLz4Size,
+                      "mixed bundle: cache_bytes equals Block 0 + Block 2 only");
+        }
+    }
+
+    // 4. Validation negative cases for block sizes and bounds.
+    {
+        auto make_raw_header_bundle = [](const std::vector<std::tuple<uint32_t, uint32_t, uint16_t>>& blks,
+                                         size_t trailing_data_bytes, bool pad_start = false) {
+            ByteWriter info(true);
+            uint8_t z16[16] = {};
+            info.raw(z16, 16);
+            info.i32(static_cast<int32_t>(blks.size()));
+            for (const auto& t : blks) {
+                info.u32(std::get<0>(t));
+                info.u32(std::get<1>(t));
+                info.u16(std::get<2>(t));
+            }
+            info.i32(0);  // 0 entries
+            ByteWriter out(true);
+            out.cstr("UnityFS");
+            out.u32(7);
+            out.cstr("5.x.x");
+            out.cstr("6000.0.60f1");
+            const size_t total_pos = out.buf.size();
+            out.u64(0);
+            out.u32(static_cast<uint32_t>(info.buf.size()));
+            out.u32(static_cast<uint32_t>(info.buf.size()));
+            out.u32(0x40u | (pad_start ? 0x200u : 0u));
+            out.align(16);
+            out.raw(info.buf.data(), info.buf.size());
+            out.buf.resize(out.buf.size() + trailing_data_bytes, 0);
+            const uint64_t total = out.buf.size();
+            for (int i = 0; i < 8; ++i) out.buf[total_pos + i] = static_cast<uint8_t>(total >> (56 - i * 8));
+            return out.buf;
+        };
+
+        std::string err;
+        // 4a. Uncompressed block with compressed_size != uncompressed_size fails cleanly.
+        auto mismatch = make_raw_header_bundle({{64u, 32u, 0u}}, 64);
+        expect(Bundle::open(std::make_shared<MemoryFile>(mismatch), &err) == nullptr &&
+                   err == "uncompressed block size mismatch",
+               "uncompressed block with compressed_size != uncompressed_size rejected (" + err + ")");
+
+        // 4b. Compressed (LZ4) block with uncompressed_size > 64 MiB still fails with "block size out of range".
+        err.clear();
+        auto huge_lz4 = make_raw_header_bundle({{(64u << 20) + 1u, 16u, 2u}}, 32);
+        expect(Bundle::open(std::make_shared<MemoryFile>(huge_lz4), &err) == nullptr &&
+                   err == "block size out of range",
+               "compressed LZ4 block > 64 MiB still rejected with 'block size out of range' (" + err + ")");
+
+        // 4c. Block running past EOF (compressed_size > f.size() - file_off) fails cleanly.
+        err.clear();
+        auto past_eof = make_raw_header_bundle({{80u << 20, 80u << 20, 0u}}, 64);
+        expect(Bundle::open(std::make_shared<MemoryFile>(past_eof), &err) == nullptr,
+               "uncompressed block extending past EOF rejected (" + err + ")");
+
+        // 4d. Multi-block cumulative file_off + compressed_size > f.size() fails cleanly.
+        err.clear();
+        auto multi_past_eof = make_raw_header_bundle({{32u, 32u, 0u}, {32u, 32u, 0u}}, 48);
+        expect(Bundle::open(std::make_shared<MemoryFile>(multi_past_eof), &err) == nullptr,
+               "cumulative blocks running past EOF rejected (" + err + ")");
+
+        // 4e. kPaddingAtStart pushing data_at past EOF fails cleanly.
+        err.clear();
+        auto pad_past_eof = make_raw_header_bundle({{0u, 0u, 0u}}, 0, /*pad_start=*/true);
+        // Only assert if info size was not already 16-byte aligned (info size = 16 + 4 + 10 + 4 = 34 bytes -> pad = 14).
+        expect(Bundle::open(std::make_shared<MemoryFile>(pad_past_eof), &err) == nullptr,
+               "kPaddingAtStart pushing data_at past EOF rejected (" + err + ")");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1594,6 +1878,7 @@ int main() {
     test_lz4_unityfs_bundle();
     test_bundle_cache_boost_oom_and_asset_db_mount();
     test_bundle_coalesced_read_ahead_and_self_cached();
+    test_large_uncompressed_and_mixed_unityfs_bundle();
     test_malformed_bounds();
     test_skip_node_aligned_scalar_vectors();
     return summary("bundle_and_typetree");
