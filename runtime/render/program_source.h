@@ -21,7 +21,7 @@
 namespace radical::render {
 
 struct ProgramKey {
-    std::string shader;                 // ShaderLab name ("Unlit/NormalShader")
+    std::string shader;                 // ShaderLab name ("Example/Unlit")
     int pass = 0;                       // index in the active subshader
     gfx::Stage stage = gfx::Stage::Vertex;
     std::vector<std::string> keywords;  // the variant's keywords

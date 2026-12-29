@@ -630,7 +630,11 @@ if [ "$PROBES" = 1 ] && [ "$TP_ROOT" != "$DEFAULT_TP_ROOT" ]; then
   [ "$DATA_DIR" = "-" ] || { DATA_NAME=${DATA_DIR#ux0:radical-data/}; DATA_NAME=${DATA_NAME%/Data}; }
   mkdir -p -- "$TP_ROOT"
   EXTRA_MOUNTS+=(-v "$TP_ROOT:$VFS/ux0/radical-data:ro")
-  for sub in typetrees t2d; do
+  PROBE_DIRS=(typetrees)
+  if [ -n "$DATA_NAME" ] && [ "$DATA_NAME" != "typetrees" ]; then
+    PROBE_DIRS+=("$DATA_NAME")
+  fi
+  for sub in "${PROBE_DIRS[@]}"; do
     if [ -d "$DEFAULT_TP_ROOT/$sub" ]; then
       REAL_SUB=$(readlink -f "$DEFAULT_TP_ROOT/$sub")
       [ -e "$TP_ROOT/$sub" ] || mkdir -p -- "$TP_ROOT/$sub"
@@ -639,13 +643,6 @@ if [ "$PROBES" = 1 ] && [ "$TP_ROOT" != "$DEFAULT_TP_ROOT" ]; then
       fi
     fi
   done
-  if [ -n "$DATA_NAME" ] && [ "$DATA_NAME" != "typetrees" ] && [ "$DATA_NAME" != "t2d" ] && [ -d "$DEFAULT_TP_ROOT/$DATA_NAME" ]; then
-    REAL_SUB=$(readlink -f "$DEFAULT_TP_ROOT/$DATA_NAME")
-    [ -e "$TP_ROOT/$DATA_NAME" ] || mkdir -p -- "$TP_ROOT/$DATA_NAME"
-    if [ -d "$TP_ROOT/$DATA_NAME" ] && [ -z "$(ls -A "$TP_ROOT/$DATA_NAME" 2>/dev/null || true)" ]; then
-      EXTRA_MOUNTS+=(-v "$REAL_SUB:$VFS/ux0/radical-data/$DATA_NAME:ro")
-    fi
-  fi
 fi
 INNER_CMD="${CHOLDS}Xvfb :99 -screen 0 960x544x24 -nolisten tcp >/dev/null 2>&1 & for i in \$(seq 50); do xdpyinfo >/dev/null 2>&1 && break; sleep .1; done; ./Vita3K --frontend sdl -r $TITLE > /out/$RUN_NAME/vita3k.log 2>&1 & P=\$!; STEP=\$(( $SECS / $SHOTS )); [ \$STEP -lt 1 ] && STEP=1; for i in \$(seq $SHOTS); do for _ in \$(seq \$STEP); do sleep 1; kill -0 \$P 2>/dev/null || break 2; [ \"\$(stat -c%s /out/$RUN_NAME/vita3k.log 2>/dev/null || echo 0)\" -gt 33554432 ] && break 2; done; import -window root /out/$RUN_NAME/shot\$i.png; done; ps -o pcpu=,rss= -p \$P > /out/$RUN_NAME/cpu-rss.txt 2>/dev/null || true; kill \$P 2>/dev/null || true; for _ in \$(seq 50); do kill -0 \$P 2>/dev/null || break; sleep .1; done; if kill -0 \$P 2>/dev/null; then kill -9 \$P 2>/dev/null || true; fi; RC=0; wait \$P || RC=\$?; echo exit=\$RC >> /out/$RUN_NAME/vita3k.log; cp -r $VFS/ux0/data /out/$RUN_NAME/ux0-data 2>/dev/null || true; rm -rf /out/$RUN_NAME/ux0-data/shader_cache"
 timeout $((SECS + 120)) docker run --rm --name "$NAME" --label "$RUN_LABEL" \
