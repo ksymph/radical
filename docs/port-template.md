@@ -21,22 +21,17 @@ The initializer detects Mono or IL2CPP and creates `recovered/game-pack.json` wi
 
 ## Build and run
 
-Build [Radical](../AGENTS.md#build-and-run) and set `MONO_CECIL` to the Mono.Cecil assembly. IL2CPP also needs `REWIND_EXE` and `REWIND_SIGNATURES`. Declare the port's offline passes, repair rules and replacements in the game pack. The usual locations are `recovered/passes/`, `recovered/compat/` and `recovered/cg/` for original Vita shaders.
+Build [Radical](../AGENTS.md#build-and-run) and set `MONO_CECIL` to the Mono.Cecil assembly. IL2CPP also needs `REWIND_EXE` and `REWIND_SIGNATURES`. Declare the port's offline passes, repair rules and replacements in the game pack. The usual locations are `recovered/passes/` and `recovered/compat/`.
 
 Disable store integration in the port. Never launch the shipped executable or GameAssembly. Keep the game install and player saves read-only.
 
 - `python -I port.py build --unity <unity-version>` generates schemas, builds the Windows x64 dn2cpp package and audits Unity icalls. Add `--2d` if both Physics3D and navigation are disabled. Use `python -I port.py audit` with the same settings to repeat the audit. Resolve critical gaps before playtesting.
 - `python -I port.py run --frames 120` runs a short, hidden, muted check with the verified offline package. Adjust the frame limit to the game. Use `--route <file>` for [repeatable input](run-harness.md).
-- `python -I port.py vita` builds the [Vita package](vita-game.md) once the title ID, asset staging and [build host](local-config.md) are configured. Read the [console instructions](vita-console.md) before using hardware.
+
+The default pack has no console settings. See the [target guides](port-workflow.md#check-the-target-platform) for other builds. If you already have a Vita title ID, the [Vita guide](port-vita.md) explains the optional initialization flags.
 
 ## Publish a browser site
 
 The template workflow tests both scripting modes on synthetic inputs. With a committed game pack it also stages the install checker. To publish it, select GitHub Actions as the Pages source and run the workflow manually on `main` with **publish** selected.
 
-For a direct-Mono VPK builder, adapt `web/builder.py` and set `packageName` in `web/config.json`. Prepare the port's translator and [public browser base](web-builder.md), then install UnityPy and tpk-ar in the staging environment. This example uses a base in `work/public-base`.
-
-```sh
-python -I port.py web --base work/public-base --out work/release-site
-```
-
-IL2CPP ports need their own Rewind adapter. Test the staged site locally before updating the workflow to prepare the base and pass `--base`. Pin the engine checkout and reusable Pages workflow to the same tested commit. Check the public files for game data, recovered code, proprietary SDK files and private paths. Keep these out of Git and Pages.
+For a game that also builds a Vita package in the browser, follow the [Vita guide](port-vita.md#browser-packages). Keep the engine checkout and reusable Pages workflow pinned to the same tested commit.

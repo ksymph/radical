@@ -1,6 +1,6 @@
 # Port a game with Radical
 
-**Get gameplay working on PC, compare it with Unity, then tune it on Vita.** This is a starting point. Use the port's existing tools and adapt the order to what you need to learn. For a regression, start with the shortest way to reproduce it.
+**Get gameplay working on PC, compare it with Unity, then tune it for the target platform.** This is a starting point. Use the port's existing tools and adapt the order to what you need to learn. For a regression, start with the shortest way to reproduce it.
 
 ## Start from a similar port
 
@@ -19,7 +19,7 @@ Look for a reference port that solved a similar problem.
 
 Build an offline package with store integration disabled in the port. [PlatformStubs](../tools/recovered/repairs/PlatformStubs.cs) can help remove dependencies. Check what callers expect from a replacement. A default return value can leave the game waiting for a service forever.
 
-Before playtesting, [audit Unity icalls](../tools/audit_icalls.py) on both PC and Vita. Trace missing or stubbed calls to game code and fix critical gaps. For IL2CPP, check recovery failures on the same paths. Follow [Radical's run and content rules](../AGENTS.md). Use the port's verified offline build for hidden, muted, frame-limited runs. Never launch the game's shipped executable or GameAssembly.
+Before playtesting, [audit Unity icalls](../tools/audit_icalls.py) for PC and any other target you plan to test. Trace missing or stubbed calls to game code and fix critical gaps. For IL2CPP, check recovery failures on the same paths. Follow [Radical's run and content rules](../AGENTS.md). Use the port's verified offline build for hidden, muted, frame-limited runs. Never launch the game's shipped executable or GameAssembly.
 
 Check what changed in the game. Choose a short way to reproduce the behavior and capture the evidence that best shows it. The [run harness](run-harness.md) supports input replay, screenshots and traces. Keep game-specific routes and assertions in the port.
 
@@ -33,15 +33,13 @@ If a reference is missing, continue useful testing and say what remains unverifi
 
 For an engine bug, [make the fix reviewable without the game](gate.md#engine-fixes-from-ports). For a port bug, check other scenes, assets or callers that share the cause.
 
-## Measure on Vita
+## Check the target platform
 
-Once the gameplay you want to measure matches Unity on PC, use that route as your baseline. An early [Vita build](vita-game.md) can still answer questions about memory, packaging or a device-only failure.
+Use a repeatable PC run as a baseline. Try an early target build when it helps answer a question about packaging, memory or hardware support. If the target is still open, keep the pack portable and continue on PC.
 
-For automated testing, recommend [xob0t/vitacompanion](https://github.com/xob0t/vitacompanion) for streamed installs and external performance readings. [Upstream VitaCompanion](https://github.com/devnoname120/vitacompanion) 1.13+ also works. Follow the [console instructions](vita-console.md) for the configured host, device lock, sandboxed saves and screen-off runs. Use PC or Vita3K for bulk shader compilation.
+Follow the guide for the platform you need. Radical supports [Windows](../AGENTS.md#build-and-run), [headless Linux](linux.md) and [PS Vita](port-vita.md). [Switch homebrew](switch.md) is experimental.
 
-Verify the installed build and check that the run reached the expensive part. A SUPERHOT benchmark ended before the later waves, and a Rubinite test reached the boss but missed its expensive attack. A scene name and a good median frame time can hide both problems.
-
-Use [frame and spike reports](vita-game.md) to focus on the slow interval. Compare the same workload before and after a change, then check that gameplay and image quality still hold up. [MRB](https://github.com/xob0t/mrb-radical/blob/main/scripts/vita/bench_full.py) and [SUPERHOT](https://github.com/xob0t/superhot-radical/blob/main/scripts/vita/check_perf.py) show different ways to do this.
+Verify the installed build and check that the route reaches the work you intend to measure. Compare the same interval before and after tuning, including gameplay and image quality.
 
 ## Share the result
 

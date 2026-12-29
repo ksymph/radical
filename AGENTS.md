@@ -4,7 +4,7 @@ Radical is an open Unity-compatible runtime for the PS Vita and PC. It loads a g
 
 ## Working on a game port
 
-When given a game directory, look for an existing port and read its instructions. For a new port, use the [template setup guide](docs/port-template.md). Follow the [port workflow](docs/port-workflow.md) as a guide. Keep game-specific work in the port checkout and run its commands there. Aim for PC parity with Unity before tuning Vita performance. Make engine fixes [testable without the game](docs/gate.md#engine-fixes-from-ports).
+When given a game directory, look for an existing port and read its instructions. For a new port, use the [template setup guide](docs/port-template.md). Follow the [port workflow](docs/port-workflow.md) as a guide. Keep game-specific work in the port checkout and run its commands there. Aim for PC parity with Unity, then follow the [target platform guide](docs/port-workflow.md#check-the-target-platform) for the chosen platform. Make engine fixes [testable without the game](docs/gate.md#engine-fixes-from-ports).
 
 ## On the user's PC
 
@@ -23,7 +23,7 @@ The user works on this PC while agents run.
 
 ## Architecture & Scope Discipline
 
-- **Static icall audit first on every new port:** Before playtesting or deep debugging on a new port, statically audit every Unity icall referenced by the game's compiled managed assemblies (for example with `python -I tools/audit_icalls.py --cpp-dir <port>/work/recovered-build/<arch>-dn2cpp/cpp`, adding `--no-physics3d --no-navmesh` for 2D ports) against Radical's implemented bindings — including `#ifdef __vita__` / `#ifndef __vita__` guards in `runtime/bindings/`. Trace every stubbed or missing icall back to its game callers, triage gameplay-critical vs benign/dead calls, and implement gameplay-, physics-, animation-, rendering-, and audio-critical icalls up front instead of waiting to discover them at runtime in `icall-report.txt`.
+- **Static icall audit first on every new port:** Before playtesting or deep debugging on a new port, statically audit every Unity icall referenced by the game's compiled managed assemblies (for example with `python -I tools/audit_icalls.py --cpp-dir <port>/work/recovered-build/<arch>-dn2cpp/cpp`, adding `--no-physics3d --no-navmesh` for 2D ports) against Radical's implemented bindings — including platform guards for the selected targets in `runtime/bindings/`. Trace every stubbed or missing icall back to its game callers, triage gameplay-critical vs benign/dead calls, and implement gameplay-, physics-, animation-, rendering-, and audio-critical icalls up front instead of waiting to discover them at runtime in `icall-report.txt`.
 - **Port-level replacement first:** Before reimplementing third-party middleware or heavy legacy libraries in Radical (FMOD Studio, `BinaryFormatter`, `Newtonsoft.Json`, store APIs, `VideoPlayer`, Post-Processing), replace or stub them at the game-port level first (using `rubinite-radical/recovered/compat/` as the model).
 - **Frozen subsystems (bug-fix only until multi-game 2D gameplay is solid):** `runtime/dn2cpp/dn2cpp_nrbf.cpp` (`BinaryFormatter`), `Radical.QuadBatch`, T2D's `LoadImage` texture-pack engine, `runtime/core/trophy_vita.cpp`, and LiveArea tooling. Do not expand these or add new pipeline hardening layers without a concrete failure.
 - **Web builder:** Share browser tooling, worker infrastructure and static site staging in `tools/web-builder/`. Keep game checks, asset conversion, packaging choices and branding in ports. LiveArea tooling remains bug-fix only.
@@ -50,7 +50,9 @@ The user works on this PC while agents run.
 - When you fix a behaviour difference from Unity, add a probe to the Unity conformance suite ([docs/conformance.md](docs/conformance.md), ctest `unity_conformance`) so it stays fixed. To find where two runs part, use `RADICAL_STATE_HASH=1` and `tools/state_diff.py` ([docs/run-harness.md](docs/run-harness.md)).
 - Keep each PR to one topic. If your work depends on another open PR, branch from it and say so in the description.
 
-## Shared hardware
+## Shared Vita hardware
+
+For Vita ports, start with the [Vita port guide](docs/port-vita.md).
 
 The consoles and the Vita build/Vita3K host may be shared with other sessions. Which console addresses the tools may drive, the lock file each one is bound to, and the Vita host come from the local config, outside the repo ([docs/local-config.md](docs/local-config.md)). Notes that belong to one PC go in `AGENTS.local.md` (gitignored) in the main checkout: the parent of `git rev-parse --path-format=absolute --git-common-dir`, which a worktree shares. Read it before touching consoles, the Vita host or locks; `CLAUDE.md` includes it only when it is in the checkout you work in. Release every lock when you're done.
 - Take a console's lock through Radical's own `python -I tools/vita-console/lock.py`, started with `device.wrapper_env(host)` so it takes that console's own lock file ([docs/vita-console.md](docs/vita-console.md)). Never drive one console while holding another's lock.

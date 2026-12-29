@@ -1507,6 +1507,103 @@ class SizedFakeConsole(FakeConsole):
         return "Installed"
 
 
+class Staging(Quick):
+    """Exercise the same staging path as a port, including the journal and a resumed FTP upload."""
+    DEST = "ux0:radical-data/game/Data"
+
+    def setUp(self):
+        super().setUp()
+        spec = importlib.util.spec_from_file_location("vita_staging", TOOLS.parent / "recovered/vita_staging.py")
+        self.stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.stage)
+        self.stage.console_device = lambda: device
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "file"
+        self.path.write_bytes(b"abc")
+        self.files = [(self.path, "sub/file")]
+        self.c = SizedFakeConsole()
+
+    def test_probe_is_read_only(self):
+        with mock.patch.object(device, "Console", return_value=self.c) as connect:
+            parts = [(self.files, self.DEST)]
+            self.stage.console_stage(HOST, parts, owner=OWNER, dry_run=True)
+            connect.assert_not_called()
+            self.stage.console_stage(HOST, parts, owner=OWNER, dry_run=True, probe=True)
+            connect.assert_called_once_with(HOST)
+            self.assertFalse(self.c.puts)
+            self.assertFalse(self.c.commands)
+            self.assertEqual(self.c.closed, 1)
+
+    def test_verify_and_repair_resumed_upload(self):
+        c = self.c
+        m = self.stage.manifest(self.files)
+        tmp = f"{self.DEST}.v-{m['digest'][:16]}.tmp-console"
+        c.put_bytes(b"bad", f"{tmp}/sub/file")  # same size, must re-send after hashing
+        c.put_bytes(b"old", f"{tmp}/extra")
+        c.puts.clear()
+        c.df = mock.Mock(return_value=(2**30, 2**30, "fake"))
+        c.put = lambda src, dst, blocksize: c.put_bytes(src.read_bytes(), dst)
+
+        def hashes(folder, seconds):
+            items = {k[len(folder) + 1:]: (len(v), hashlib.sha256(v).hexdigest())
+                     for k, v in c.under(folder).items()}
+            return items, None, 1
+
+        c.hash = mock.Mock(side_effect=hashes)
+        self.stage.console_send(c, self.files, self.DEST, False, owner=OWNER)
+        self.assertEqual(c.hash.call_count, 2)
+        self.assertEqual(c.puts.count(f"{tmp}/sub/file"), 1)
+        self.assertEqual(c.files[f"{self.DEST}/sub/file"], b"abc")
+        self.assertNotIn(f"{self.DEST}/extra", c.files)
+        self.assertEqual(c.files[f"{self.DEST}/{RECORD}"], (m["digest"] + "\n").encode())
+        self.assertEqual(c.files[f"{self.DEST}/{device.OWNER_FILE}"], device.owner_marker(OWNER, m["digest"]))
+        c.puts.clear()
+        self.stage.console_send(c, self.files, self.DEST, False, owner=OWNER)
+        self.assertFalse(c.puts)
+
+    def test_manifest_and_host_verification(self):
+        m = self.stage.manifest(self.files)
+        sha = hashlib.sha256(b"abc").hexdigest()
+        self.assertEqual(m["digest"], hashlib.sha256(b"sub/file\x003\x00" + sha.encode() + b"\n").hexdigest())
+        for name in ("../file", "/file", "a//file", RECORD, self.stage.MANIFEST, "sub/file"):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.stage.manifest(self.files + [(self.path, name)])
+        with self.assertRaises(SystemExit):
+            self.stage.manifest(self.files, {"sub/file": "0" * 64})
+        folder = self.path.parent / "test"
+        (folder / "sub").mkdir(parents=True)
+        copy = folder / "sub/file"
+        copy.write_bytes(b"abc")
+        (folder / self.stage.MANIFEST).write_text(json.dumps(m), encoding="utf-8")
+        scope = {}
+        exec(self.stage.VERIFY_FN, scope)
+        self.assertIsNone(scope["verify"](folder))
+        self.assertIn("digest", scope["verify"](folder, "0" * 64))
+        copy.write_bytes(b"xyz")
+        self.assertIn("sub/file", scope["verify"](folder))
+
+    def test_host_request_and_lock(self):
+        import shlex
+        root = "/test/ux0/radical-data"
+        host = self.stage.Host(HOST, root + "/game", "/test/locks/game.lock")
+        entries = [{"key": key, "dest": f"{root}/game/{key}", "digest": "1" * 64, "tmp": ""}
+                   for key in ("data", "schemas")]
+        command = shlex.split(host.publish_command(entries))
+        self.assertIn(host.lock, command)
+        self.assertEqual(command[-2], self.stage.PUBLISH)
+        payload = json.loads(command[-1])
+        self.assertEqual(payload["root"], root)
+        self.assertEqual(payload["request"], root + "/game/stage.request")
+        self.assertEqual(payload["entries"], entries)
+        for dest in (root + "/other/Data", root + "/game/../Data"):
+            with self.assertRaises(SystemExit):
+                host.publish_command([dict(entries[0], dest=dest), entries[1]])
+        with self.assertRaises(SystemExit):
+            host.publish_command([dict(entries[0], tmp=entries[0]["dest"] + ".v-" + "1" * 16 + ".tmp-../bad"),
+                                  entries[1]])
+
+
 def put_staged_data(c, data_dir, stage_sha, files, owner="stager"):
     """Populates a staged game data folder on FakeConsole matching stage_data.py's metadata files."""
     c.mkdirs(data_dir)
