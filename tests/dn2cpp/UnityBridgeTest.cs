@@ -402,6 +402,14 @@ namespace RadicalBridgeTest
         ~Finalizable() { System.Threading.Interlocked.Increment(ref GameBehaviour.FinalizedCount); }
     }
 
+    // Typeof-only generic definition (never statically closed) used to exercise runtime
+    // template synthesis in Assembly.GetType while verifying illegal pointer/byref/void
+    // generic arguments are rejected.
+    public class TypeofOnlyMarker<T>
+    {
+        public int Tag;
+    }
+
     // A value type with an instance method that writes its receiver and a by-ref argument.
     public struct Counter
     {
@@ -878,8 +886,25 @@ namespace RadicalBridgeTest
             if (mscorlib.GetType("System.String&") != strByRef) return 27;
             if (mscorlib.GetType("System.Int32&&") != null) return 28;
             if (mscorlib.GetType("System.Int32&[]") != null) return 29;
+            if (mscorlib.GetType("System.Int32&*") != null) return 120;
+            if (mscorlib.GetType("System.Void[]") != null) return 121;
+            if (mscorlib.GetType("System.Int32[*]") != null) return 122;
+            if (mscorlib.GetType("System.Int32[,]") != typeof(int[,])) return 123;
+            if (mscorlib.GetType("System.Int32*[]") != intPtr.MakeArrayType()) return 124;
             if (mscorlib.GetType("System.Collections.Generic.List`1[[System.String, mscorlib]]") != listStr) return 30;
             if (mscorlib.GetType("System.Collections.Generic.List`1[System.String]") != listStr) return 31;
+            if (mscorlib.GetType("System.Collections.Generic.List`1[System.Int32*]") != null) return 32;
+            if (mscorlib.GetType("System.Collections.Generic.List`1[System.Int32&]") != null) return 33;
+            if (mscorlib.GetType("System.Collections.Generic.List`1[System.Void]") != null) return 34;
+
+            // Runtime-template typeof-only generic: valid argument synthesizes and round-trips,
+            // while pointer, byref, and Void arguments must be rejected rather than synthesized.
+            Type markerOpen = typeof(TypeofOnlyMarker<>);
+            Type markerStr = markerOpen.MakeGenericType(typeof(string));
+            if (markerStr == null || self.GetType("RadicalBridgeTest.TypeofOnlyMarker`1[[System.String, mscorlib]]") != markerStr) return 35;
+            if (self.GetType("RadicalBridgeTest.TypeofOnlyMarker`1[[System.Int32*, mscorlib]]") != null) return 36;
+            if (self.GetType("RadicalBridgeTest.TypeofOnlyMarker`1[[System.Int32&, mscorlib]]") != null) return 37;
+            if (self.GetType("RadicalBridgeTest.TypeofOnlyMarker`1[[System.Void, mscorlib]]") != null) return 38;
 
             // 3. Assembly.CreateInstance and Activator.CreateInstance(asmName, typeName) through facade mscorlib.
             // Touch Activator.CreateInstance(typeof(MemoryStream), object[]) so --trim-reflection retains
@@ -919,6 +944,7 @@ namespace RadicalBridgeTest
             if (mscorlib.GetType("RadicalBridgeTest.GameBehaviour, UnityBridgeTest") != null) return 72;
             if (mscorlib.GetType("System.String, mscorlib") != null) return 73;
             if (self.GetType("RadicalBridgeTest.GameBehaviour, UnityBridgeTest") != null) return 74;
+            if (self.CreateInstance("System.String, mscorlib") != null) return 75;
 
             // 7. throwOnError: true throws TypeLoadException on missing/unscoped types and
             // ArgumentException on top-level assembly qualifiers (matching .NET).
@@ -941,6 +967,11 @@ namespace RadicalBridgeTest
             try { mscorlib.GetType("RadicalBridgeTest.GameBehaviour, UnityBridgeTest", true); }
             catch (ArgumentException) { threw = true; }
             if (!threw) return 83;
+
+            threw = false;
+            try { Activator.CreateInstance("UnityBridgeTest", "System.String, mscorlib"); }
+            catch (ArgumentException) { threw = true; }
+            if (!threw) return 84;
 
             return 0;
         }
