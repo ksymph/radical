@@ -2,12 +2,6 @@
 
 Builds, packages, runs, and profiles a game pack ([game-pack.md](game-pack.md)) for PS Vita (Vita3K and real consoles) using `dn2cpp` — Radical's only ARMv7 AOT backend (`build.py --arch armv7` refuses `--backend il2cpp`, `vita_target: 10`).
 
-## App version
-
-Native `vpk` builds and browser builders use the **port's release tag** for `sce_sys/param.sfo` field `APP_VER`. The PC game's build ID stays separate. The [Katana ZERO convention](https://github.com/xob0t/katana-zero-vita/blob/main/loader/CMakeLists.txt) maps `v1.7.2` to `01.72` and `v1.7` to `01.70`. Each component must be a single digit. A checkout without a usable tag defaults to `01.00`.
-
-The native build reads Git history from the pack directory and records `vita_build.app_ver` in the VPK provenance. Commits since a tag and local changes retain that tag's app version. Fetch port history and tags before building a release. When invoking CMake directly, pass `-DRADICAL_VITA_APP_VER=01.72` with the appropriate value.
-
 ## Key files
 
 | Path | Role |
@@ -30,6 +24,12 @@ python -I -B tools/spikes.py <run folder> [--window FIRST-LAST] [--ms 33] [--fra
 ```
 
 Staged game data must exist at `vita.data` (`ux0:radical-data/<game>/Data`; schemas in `<game>/typetrees` or `ux0:radical-data/typetrees`, or `;`-separated `schemas`). `RADICAL_DATA`/`RADICAL_SCHEMAS` and `vita_emu.sh --stage-request <file> --stage-lock <name>` support atomic immutable versioned staging via `.hold` flocks.
+
+## App version
+
+Native `vpk` builds and browser builders use the **port's release tag** for `sce_sys/param.sfo` field `APP_VER`. The PC game's build ID stays separate. The [Katana ZERO convention](https://github.com/xob0t/katana-zero-vita/blob/main/loader/CMakeLists.txt) maps `v1.7.2` to `01.72` and `v1.7` to `01.70`. Each component must be a single digit. A checkout without a usable tag defaults to `01.00`.
+
+The native build reads Git history from the pack directory and records `vita_build.app_ver` in the VPK provenance. Commits since a tag and local changes retain that tag's app version. Fetch port history and tags before building a release. When invoking CMake directly, pass `-DRADICAL_VITA_APP_VER=01.72` with the appropriate value.
 
 ## Safe VPK, heap, and host (`hosts/vita/game_main.cpp`)
 
