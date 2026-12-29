@@ -1,0 +1,5 @@
+{
+  "probe": "humanoid-root-yaw",
+  "fps": 60,
+  "build": "mono"
+}
