@@ -79,15 +79,28 @@ def child_env(**extra):
 
 @cache
 def _pipeline():
-    # Load this checkout's pipeline only for dn2cpp. A port can have its own build.py.
+    # build.py prepends its folder and imports two siblings by bare name. Keep
+    # those imports local to this load, even if the port has namesakes.
     spec = importlib.util.spec_from_file_location("recovered_build", REPO / "tools/recovered/build.py")
     pipeline = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pipeline)
+    paths = sys.path[:]
+    previous = {name: sys.modules.pop(name, _UNSET) for name in ("pack", "provenance")}
+    try:
+        spec.loader.exec_module(pipeline)
+    finally:
+        sys.path[:] = paths
+        for name, module in previous.items():
+            if module is _UNSET:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
     return pipeline
 
 
 def verified_dn2cpp_assembly(game, pack, package, *, pack_env=None):
     """Check the install and offline Windows package as in the SUPERHOT and SIGNALIS ports (MIT)."""
+    if not game or not pack or not package:
+        raise ValueError("game, pack and package paths are required")
     pipeline = _pipeline()
     try:
         loaded = pipeline.packs.load(pack, env=pack_env)
@@ -102,18 +115,53 @@ def verified_dn2cpp_assembly(game, pack, package, *, pack_env=None):
         info = json.loads(info_path.read_text(encoding="utf-8"))
     except ValueError as err:
         sys.exit(f"{info_path}: {err}")
+    # --recovered can opt out of a pack replacement without changing the pack digest.
+    expected = sorted(a.name for a in loaded.assemblies if a.replacement)
     if (not isinstance(info, dict) or info.get("pack_digest") != loaded.digest
             or info.get("game_build") != checked.build or info.get("backend") != "dn2cpp"
+            or info.get("replaced", []) != expected
             or info.get(dll.name) != pipeline.sha256(dll)):
         sys.exit("Game, offline pass or GameAssembly changed. Run port.py build again.")
     return dll
 
 
+def _frames(value, *, interactive=False):
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or not (0 if interactive else 1) <= value <= 2147483647:
+        raise ValueError("expected a positive 32-bit frame count or 0 for interactive play" if interactive
+                         else "an explicit positive --frames is required")
+    return value
+
+
 def dn2cpp_command(exe, game, work, schemas, frames, *, pack, package, pack_env=None):
-    """Build argv only. The port owns the frame policy, environment, working directory and output."""
+    """Build argv only. Zero requests interactive play, for which the host needs --frames omitted."""
+    frames = _frames(frames, interactive=True)
+    if not exe or not work or not schemas:
+        raise ValueError("exe, work and schemas paths are required")
     dll = verified_dn2cpp_assembly(game, pack, package, pack_env=pack_env)
-    return [exe, "--game", game, "--game-assembly", dll, "--work", work, "--schemas", schemas,
-            "--frames", str(frames)]
+    cmd = [exe, "--game", game, "--game-assembly", dll, "--work", work, "--schemas", schemas]
+    if frames:
+        cmd += ["--frames", str(frames)]
+    return cmd
+
+
+def _dn2cpp_env(env):
+    # Windows compares environment keys case-insensitively.
+    child = {k.upper() if k.upper() in ("RADICAL_WINDOW", "RADICAL_AUDIO") else k: v for k, v in env.items()}
+    audio = child.get("RADICAL_AUDIO", "null")
+    if audio.startswith("wav:"):
+        path = Path(audio[4:])
+        if not path.is_absolute():
+            raise ValueError("expected an absolute WAV file path inside work")
+        path = output_dir(path)
+        if path.suffix.lower() != ".wav" or path.is_dir():
+            raise ValueError("expected a WAV file inside work")
+        audio = f"wav:{path}"
+    else:
+        audio = "null"
+    child.update(RADICAL_WINDOW="hidden", RADICAL_AUDIO=audio)
+    return child
 
 
 def run_radical(exe, game, work, schemas, frames, env, timeout=1800, game_assembly=None, il2cpp_data=None,
@@ -122,22 +170,21 @@ def run_radical(exe, game, work, schemas, frames, env, timeout=1800, game_assemb
     run a build of the game's code from recovered IL (tools/recovered/build.py) instead of the game's own.
     For dn2cpp pass pack and dn2cpp_package instead. pack_env only resolves pack inputs.
     steam_appid, if given, is passed as --steam-appid for an un-stubbed Steam binary."""
-    frames = int(frames)
-    if not 1 <= frames <= 2147483647:
-        raise ValueError("an explicit positive --frames is required")
+    frames = _frames(frames)
     if (game_assembly is None) != (il2cpp_data is None):
         raise ValueError("--game-assembly and --il2cpp-data go together")
     if pack is not _UNSET or dn2cpp_package is not _UNSET or pack_env is not None:
-        if pack in (_UNSET, None, "") or dn2cpp_package in (_UNSET, None, ""):
+        if pack is _UNSET or dn2cpp_package is _UNSET:
             raise ValueError("pass pack and dn2cpp_package together")
         if game_assembly is not None or steam_appid is not None:
             raise ValueError("pass pack and dn2cpp_package together without IL2CPP or Steam options")
         cmd = dn2cpp_command(exe, game, work, schemas, frames, pack=pack, package=dn2cpp_package, pack_env=pack_env)
-        audio = env.get("RADICAL_AUDIO", "null")
-        env = dict(env, RADICAL_WINDOW="hidden", RADICAL_AUDIO=audio if audio.startswith("wav:") else "null")
+        env = _dn2cpp_env(env)
     else:
         cmd = [exe, "--game", game, "--frames", frames, "--work", work, "--schemas", schemas]
         if game_assembly is not None:
+            if not game_assembly or not il2cpp_data:
+                raise ValueError("--game-assembly and --il2cpp-data must be nonempty")
             cmd += ["--game-assembly", game_assembly, "--il2cpp-data", il2cpp_data]
         if steam_appid is not None:
             cmd += ["--steam-appid", steam_appid]

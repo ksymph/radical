@@ -16,14 +16,16 @@ Unattended runs must be hidden, silent, and bounded (`AGENTS.md`): `RADICAL_WIND
 
 ### Verified Windows dn2cpp packages
 
-Pass the game pack and package directory together. The harness checks the install against the pack, then checks the pack digest, game build, backend and DLL SHA-256 in `build-info.json` before launching. A failed check stops the run. The command includes `--game-assembly` and omits `--il2cpp-data`.
+Pass the game pack and package directory together. The harness checks the install against the pack, then checks the pack digest, game build, backend, replacements and DLL SHA-256 in `build-info.json`. A failed check stops the run, including when `--recovered` skipped a pack replacement. The command includes `--game-assembly` and omits `--il2cpp-data`.
 
 ```python
 common.run_radical(exe, game, work, schemas, 120, common.child_env(),
                    pack=PACK, dn2cpp_package=PACKAGE)
 ```
 
-Ports that manage their own run and play sessions can keep their environment, frame policy, working directory and output handling. Use absolute paths when changing directories.
+Automated runs require 1 to 2147483647 frames. They run hidden with null audio unless you pass an absolute `wav:` path to a WAV file under the harness work root. Call `common.set_work(WORK)` for a port's own root.
+
+Ports that manage their own run and play sessions can keep their environment, working directory and output handling. Only `dn2cpp_command` accepts zero for interactive play. It omits `--frames` because the host rejects `--frames 0`. Use absolute paths when changing directories.
 
 ```python
 def launch(exe, game, work, schemas, frames, env):
