@@ -448,6 +448,12 @@ RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_Log(UnityEngine.LogType,Uni
     debug_message(type, managed::to_utf8(msg));
 }
 
+// Unity 2018/2019 overload without the LogOption parameter (the one UnityEngine.Debug.Log calls).
+RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_Log(UnityEngine.LogType,System.String,UnityEngine.Object)",
+              void, debug_log_legacy, (int32_t type, Il2CppString* msg, Il2CppObject* context)) {
+    debug_message(type, managed::to_utf8(msg));
+}
+
 RADICAL_ICALL("UnityEngine.DebugLogHandler::Internal_LogException_Injected(System.Exception,System.IntPtr)", void,
               debug_internal_log_exception, (Il2CppException* exception, intptr_t context)) {
     char message[4096] = {0};
