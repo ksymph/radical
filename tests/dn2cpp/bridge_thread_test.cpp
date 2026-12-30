@@ -130,6 +130,8 @@ extern "C" void* __real__Z31dn2cpp_native_library_load_namePKciii(const char*, i
 extern "C" void* dn2cpp_native_library_get_export(void*, const char*) { return nullptr; }
 extern "C" void dn2cpp_radical_bf_serialize(Dn2CppObject*, Dn2CppObject*) {}
 extern "C" Dn2CppObject* dn2cpp_radical_bf_deserialize(Dn2CppObject*) { return nullptr; }
+extern "C" void dn2cpp_radical_bf_serialize_ex(Dn2CppObject*, Dn2CppObject*, Dn2CppObject*) {}
+extern "C" Dn2CppObject* dn2cpp_radical_bf_deserialize_ex(Dn2CppObject*, Dn2CppObject*) { return nullptr; }
 
 namespace {
 

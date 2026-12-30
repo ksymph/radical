@@ -362,6 +362,35 @@ int32_t prim_storage_size(NrbfPrimitiveType p) {
     }
 }
 
+// Reads a boxed primitive's payload back to its packed NRBF representation. dn2cpp widens narrow
+// primitives and narrow enums to a 4-byte int32_t in boxes.
+void read_boxed_primitive(const Dn2CppObject* box, NrbfPrimitiveType p, void* out_raw) {
+    const void* payload = reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject);
+    int32_t sz = prim_storage_size(p);
+    if (sz < 4) {
+        int32_t widened = 0;
+        std::memcpy(&widened, payload, sizeof(widened));
+        if (p == kPrimBoolean) {
+            uint8_t v = widened != 0 ? 1u : 0u;
+            std::memcpy(out_raw, &v, 1);
+        } else if (p == kPrimByte) {
+            uint8_t v = static_cast<uint8_t>(widened);
+            std::memcpy(out_raw, &v, 1);
+        } else if (p == kPrimSByte) {
+            int8_t v = static_cast<int8_t>(widened);
+            std::memcpy(out_raw, &v, 1);
+        } else if (p == kPrimInt16) {
+            int16_t v = static_cast<int16_t>(widened);
+            std::memcpy(out_raw, &v, 2);
+        } else {
+            uint16_t v = static_cast<uint16_t>(widened);
+            std::memcpy(out_raw, &v, 2);
+        }
+    } else {
+        std::memcpy(out_raw, payload, static_cast<size_t>(sz));
+    }
+}
+
 bool is_corelib_asm_name(const char* asm_name) {
     if (!asm_name || !*asm_name) return true;
     return std::strcmp(asm_name, "System.Private.CoreLib") == 0 ||
@@ -673,6 +702,227 @@ NrbfMetaIndex& meta_index() {
     return *idx;
 }
 
+// ---------------------------------------------------------------------------
+// Reflection metadata accessors for BCL types outside RadicalClassDesc
+// ---------------------------------------------------------------------------
+
+const Dn2CppTypeInfo* find_type_by_registry_name(const char* name) {
+    if (!name || !*name) return nullptr;
+    return dn2cpp_type_registry_find(name, static_cast<int32_t>(std::strlen(name)));
+}
+
+bool type_implements(const Dn2CppTypeInfo* ti, const char* interface_full_name) {
+    if (!ti) return false;
+    const Dn2CppTypeInfo* itf = find_type_by_registry_name(interface_full_name);
+    return itf && dn2cpp_typeinfo_assignable(ti, itf) != 0;
+}
+
+bool find_reflection_method(const Dn2CppTypeInfo* start_ti, const char* name, int32_t argc,
+                            Dn2CppMethodInfo* out) {
+    if (!start_ti || !name) return false;
+    for (const Dn2CppTypeInfo* cur = start_ti; cur; cur = cur->base) {
+        Dn2CppTypeReflection refl = cur->reflection();
+        if (!refl.methods || refl.methodCount <= 0) continue;
+        for (int32_t i = 0; i < refl.methodCount; ++i) {
+            const Dn2CppMethodInfo m = *refl.methods[i];
+            if (!m.name || !m.invoker) continue;
+            if (m.paramCount == argc && std::strcmp(m.name, name) == 0) {
+                if (out) *out = m;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool find_reflection_ctor(const Dn2CppTypeInfo* ti, int32_t argc, const Dn2CppTypeInfo* p0,
+                          const Dn2CppTypeInfo* p1, Dn2CppMethodInfo* out) {
+    if (!ti) return false;
+    Dn2CppTypeReflection refl = ti->reflection();
+    if (!refl.ctors || refl.ctorCount <= 0) return false;
+    bool have_fallback = false;
+    Dn2CppMethodInfo fallback{};
+    for (int32_t i = 0; i < refl.ctorCount; ++i) {
+        const Dn2CppMethodInfo m = *refl.ctors[i];
+        if (!m.invoker || m.paramCount != argc) continue;
+        if (!have_fallback) {
+            fallback = m;
+            have_fallback = true;
+        }
+        if (!m.parameters) continue;
+        bool ok = true;
+        if (argc > 0 && p0 && m.parameters[0] && m.parameters[0]->paramType &&
+            m.parameters[0]->paramType != p0) {
+            ok = false;
+        }
+        if (argc > 1 && p1 && m.parameters[1] && m.parameters[1]->paramType &&
+            m.parameters[1]->paramType != p1) {
+            ok = false;
+        }
+        if (ok) {
+            if (out) *out = m;
+            return true;
+        }
+    }
+    if (have_fallback) {
+        if (out) *out = fallback;
+        return true;
+    }
+    return false;
+}
+
+bool find_reflection_field(const Dn2CppTypeInfo* start_ti, const char* name, Dn2CppFieldInfo* out) {
+    if (!start_ti || !name) return false;
+    for (const Dn2CppTypeInfo* cur = start_ti; cur; cur = cur->base) {
+        Dn2CppTypeReflection refl = cur->reflection();
+        if (!refl.fields || refl.fieldCount <= 0) continue;
+        for (int32_t i = 0; i < refl.fieldCount; ++i) {
+            const Dn2CppFieldInfo f = *refl.fields[i];
+            if (!f.name) continue;
+            if (std::strcmp(f.name, name) == 0) {
+                if (out) *out = f;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+Dn2CppObject* reflection_get_field(Dn2CppObject* obj, const char* name) {
+    if (!obj || !obj->type) return nullptr;
+    Dn2CppFieldInfo f{};
+    if (!find_reflection_field(obj->type, name, &f) || !f.getter) return nullptr;
+    return f.getter(obj);
+}
+
+int32_t read_boxed_i32(const Dn2CppObject* box, int32_t fallback) {
+    if (!box) return fallback;
+    int32_t v = fallback;
+    std::memcpy(&v, reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject), sizeof(v));
+    return v;
+}
+
+using Dn2CppReflectionInvoker = Dn2CppObject* (*)(void* fn, Dn2CppObject* self, Dn2CppObject** args,
+                                                  const Dn2CppTypeInfo* ret_ti);
+
+Dn2CppObject* reflection_invoke(const Dn2CppMethodInfo* method, Dn2CppObject* self, Dn2CppObject** args,
+                                const Dn2CppTypeInfo* ret_ti) {
+    if (!method || !method->invoker || !method->fnPtr) {
+        throw_serialization_error("Required serialization method has no compiled body in this build.");
+    }
+    return reinterpret_cast<Dn2CppReflectionInvoker>(method->invoker)(method->fnPtr, self, args, ret_ti);
+}
+
+// Holds the formatter's surrogate selector and StreamingContext for one Serialize/Deserialize call.
+struct NrbfSurrogateContext {
+    GcRootPool* roots = nullptr;
+    Dn2CppObject* formatter = nullptr;
+    Dn2CppObject* selector = nullptr;
+    Dn2CppObject* context_box = nullptr;
+    Dn2CppObject* converter = nullptr;
+    bool active = false;
+    std::unordered_map<const Dn2CppTypeInfo*, Dn2CppObject*> cache;
+
+    void init(Dn2CppObject* bf, GcRootPool& pool) {
+        roots = &pool;
+        formatter = bf;
+
+        int32_t state = 0x00FF;
+        Dn2CppFieldInfo ctx_field{};
+        bool have_ctx_field = bf && find_reflection_field(bf->type, "_context", &ctx_field);
+        Dn2CppObject* ctx_obj = (have_ctx_field && ctx_field.getter) ? ctx_field.getter(bf) : nullptr;
+        if (ctx_obj && ctx_obj->type) {
+            Dn2CppObject* state_box = reflection_get_field(ctx_obj, "_state");
+            if (state_box) state = read_boxed_i32(state_box, state);
+        }
+        const Dn2CppTypeInfo* scti = have_ctx_field ? ctx_field.fieldType
+                                                     : find_type_by_registry_name("System.Runtime.Serialization.StreamingContext");
+        if (!scti) {
+            throw_serialization_error("Missing StreamingContext metadata for BinaryFormatter surrogates.");
+        }
+        size_t sz = scti->instanceSize > 0 ? static_cast<size_t>(scti->instanceSize) : 2 * sizeof(void*);
+        std::vector<uint8_t> raw(sz, 0);
+        context_box = dn2cpp_box_by_handle(scti, raw.data());
+        Dn2CppFieldInfo state_field{};
+        if (find_reflection_field(scti, "_state", &state_field) && state_field.setter) {
+            int32_t st = state;
+            Dn2CppObject* st_box = dn2cpp_box_by_handle(&dn2cpp_int32_type, &st);
+            state_field.setter(context_box, st_box);
+        }
+
+        const Dn2CppTypeInfo* fcti =
+            find_type_by_registry_name("System.Runtime.Serialization.FormatterConverter");
+        if (!fcti) {
+            throw_serialization_error("Missing FormatterConverter metadata for BinaryFormatter surrogates.");
+        }
+        Dn2CppMethodInfo fctor{};
+        if (!find_reflection_ctor(fcti, 0, nullptr, nullptr, &fctor) &&
+            !find_reflection_method(fcti, ".ctor", 0, &fctor)) {
+            throw_serialization_error("FormatterConverter constructor has no compiled body in this build.");
+        }
+        size_t fsz = fcti->instanceSize > 0 ? static_cast<size_t>(fcti->instanceSize) : sizeof(Dn2CppObject);
+        if (fsz < sizeof(Dn2CppObject)) fsz = sizeof(Dn2CppObject);
+        converter = static_cast<Dn2CppObject*>(dn2cpp_alloc(fsz));
+        converter->type = fcti;
+        reflection_invoke(&fctor, converter, nullptr, nullptr);
+
+        if (formatter) roots->add(formatter);
+        Dn2CppObject* sel = bf ? reflection_get_field(bf, "_surrogates") : nullptr;
+        if (sel) {
+            selector = sel;
+            roots->add(selector);
+            active = true;
+        }
+        roots->add(context_box);
+        roots->add(converter);
+    }
+
+    Dn2CppObject* new_serialization_info(const Dn2CppTypeInfo* obj_ti) const {
+        if (!converter) {
+            throw_serialization_error("No FormatterConverter available for SerializationInfo.");
+        }
+        const Dn2CppTypeInfo* siti =
+            find_type_by_registry_name("System.Runtime.Serialization.SerializationInfo");
+        if (!siti) {
+            throw_serialization_error("Missing SerializationInfo metadata for BinaryFormatter surrogates.");
+        }
+        const Dn2CppTypeInfo* conv_ti =
+            find_type_by_registry_name("System.Runtime.Serialization.IFormatterConverter");
+        Dn2CppMethodInfo ctor{};
+        if (!find_reflection_ctor(siti, 2, &dn2cpp_type_type, conv_ti, &ctor) &&
+            !find_reflection_method(siti, ".ctor", 2, &ctor)) {
+            throw_serialization_error("SerializationInfo constructor has no compiled body in this build.");
+        }
+        size_t sz = siti->instanceSize > 0 ? static_cast<size_t>(siti->instanceSize) : sizeof(Dn2CppObject);
+        if (sz < sizeof(Dn2CppObject)) sz = sizeof(Dn2CppObject);
+        auto* info = static_cast<Dn2CppObject*>(dn2cpp_alloc(sz));
+        info->type = siti;
+        Dn2CppObject* args[2];
+        args[0] = reinterpret_cast<Dn2CppObject*>(dn2cpp_get_type_from_handle(obj_ti));
+        args[1] = converter;
+        reflection_invoke(&ctor, info, args, nullptr);
+        return info;
+    }
+
+    Dn2CppObject* get(const Dn2CppTypeInfo* ti) {
+        if (!active || !ti) return nullptr;
+        auto it = cache.find(ti);
+        if (it != cache.end()) return it->second;
+        Dn2CppMethodInfo m{};
+        if (!find_reflection_method(selector->type, "GetSurrogate", 3, &m)) {
+            throw_serialization_error("SurrogateSelector.GetSurrogate has no compiled body in this build.");
+        }
+        Dn2CppObject* args[3];
+        args[0] = reinterpret_cast<Dn2CppObject*>(dn2cpp_get_type_from_handle(ti));
+        args[1] = context_box;
+        Dn2CppObject* out_selector = nullptr;
+        args[2] = reinterpret_cast<Dn2CppObject*>(&out_selector);
+        Dn2CppObject* result = reflection_invoke(&m, selector, args, nullptr);
+        cache.emplace(ti, result);
+        return result;
+    }
+};
+
 const char* class_assembly_name(const RadicalClassDesc* cd) {
     if (!cd) return nullptr;
     const RadicalModuleRegistration* reg = dn2cpp_radical_get_module_reg();
@@ -719,7 +969,17 @@ std::string clr_name_of_ti(const Dn2CppTypeInfo* ti, std::string* out_asm) {
             return s;
         }
     }
-    if (out_asm) *out_asm = "mscorlib";
+    const Dn2CppTypeReflection refl = ti->reflection();
+    const char* an = refl.assemblyName;
+    if ((!an || !*an) && ti->genericDef) {
+        const Dn2CppTypeReflection drefl = ti->genericDef->reflection();
+        an = drefl.assemblyName;
+    }
+    if (out_asm) *out_asm = (an && *an) ? an : "mscorlib";
+    if (Dn2CppString* full = dn2cpp_type_fullname(ti)) {
+        std::string s = utf16_to_utf8(full->chars, full->length);
+        if (!s.empty()) return s;
+    }
     return ti->name ? ti->name : "System.Object";
 }
 
@@ -1093,9 +1353,13 @@ struct NrbfSerializer {
     std::unordered_map<const Dn2CppObject*, int32_t> obj_to_id;
     std::unordered_map<std::string, int32_t> asm_to_lib_id;
     std::unordered_map<const RadicalClassDesc*, int32_t> class_meta_id;
+    std::unordered_map<const Dn2CppTypeInfo*, int32_t> info_class_meta_id;
     std::deque<std::pair<int32_t, int32_t>> work_queue;  // (oid, root_idx)
+    NrbfSurrogateContext surr;
 
-    explicit NrbfSerializer(Dn2CppObject* stream) : w(stream, roots) {}
+    NrbfSerializer(Dn2CppObject* stream, Dn2CppObject* formatter) : w(stream, roots) {
+        surr.init(formatter, roots);
+    }
 
     int32_t alloc_id() {
         if (next_id >= kMaxObjectCount) {
@@ -1300,32 +1564,153 @@ struct NrbfSerializer {
         (void)depth;
     }
 
-    static void read_boxed_primitive(const Dn2CppObject* box, NrbfPrimitiveType p, void* out_raw) {
-        const void* payload = reinterpret_cast<const uint8_t*>(box) + sizeof(Dn2CppObject);
-        int32_t sz = prim_storage_size(p);
-        if (sz < 4) {
-            // dn2cpp widens narrow primitives and narrow enums to 4-byte int32_t in boxes.
-            int32_t widened = 0;
-            std::memcpy(&widened, payload, sizeof(widened));
-            if (p == kPrimBoolean) {
-                uint8_t v = widened != 0 ? 1u : 0u;
-                std::memcpy(out_raw, &v, 1);
-            } else if (p == kPrimByte) {
-                uint8_t v = static_cast<uint8_t>(widened);
-                std::memcpy(out_raw, &v, 1);
-            } else if (p == kPrimSByte) {
-                int8_t v = static_cast<int8_t>(widened);
-                std::memcpy(out_raw, &v, 1);
-            } else if (p == kPrimInt16) {
-                int16_t v = static_cast<int16_t>(widened);
-                std::memcpy(out_raw, &v, 2);
-            } else {
-                uint16_t v = static_cast<uint16_t>(widened);
-                std::memcpy(out_raw, &v, 2);
-            }
-        } else {
-            std::memcpy(out_raw, payload, static_cast<size_t>(sz));
+    // Writes a class record whose members come from a populated SerializationInfo: the
+    // common wire path for ISerializationSurrogate and ISerializable objects.
+    void write_info_class_record(int32_t oid, const Dn2CppTypeInfo* ti, Dn2CppObject* info, int depth) {
+        if (depth > kMaxRecursionDepth) {
+            throw_serialization_error("Object nesting exceeds maximum NRBF recursion depth.");
         }
+        int32_t count = read_boxed_i32(reflection_get_field(info, "_count"), -1);
+        if (count < 0 || count > kMaxMemberCount) {
+            throw_serialization_error("Invalid SerializationInfo member count.");
+        }
+        Dn2CppObject* names_obj = reflection_get_field(info, "_names");
+        Dn2CppObject* values_obj = reflection_get_field(info, "_values");
+        Dn2CppObject* types_obj = reflection_get_field(info, "_types");
+        if (count > 0 && (!names_obj || !values_obj || !types_obj)) {
+            throw_serialization_error("SerializationInfo arrays are missing.");
+        }
+        auto* names = reinterpret_cast<Dn2CppArrayRef*>(names_obj);
+        auto* values = reinterpret_cast<Dn2CppArrayRef*>(values_obj);
+        auto* types = reinterpret_cast<Dn2CppArrayRef*>(types_obj);
+        if (count > 0 && (names->length < count || values->length < count || types->length < count)) {
+            throw_serialization_error("SerializationInfo member count exceeds its arrays.");
+        }
+
+        std::vector<std::string> entry_names;
+        std::vector<Dn2CppObject*> entry_values;
+        std::vector<TypeInfoWire> wire_types;
+        entry_names.reserve(static_cast<size_t>(count));
+        entry_values.reserve(static_cast<size_t>(count));
+        wire_types.reserve(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i) {
+            auto* ns = static_cast<Dn2CppString*>(names->data[i]);
+            entry_names.push_back(ns ? utf16_to_utf8(ns->chars, ns->length) : std::string());
+            Dn2CppObject* tobj = types->data[i];
+            if (!tobj) {
+                throw_serialization_error("SerializationInfo entry has no type.");
+            }
+            const Dn2CppTypeInfo* eti = dn2cpp_type_info_or_null(reinterpret_cast<const Dn2CppType*>(tobj));
+            if (!eti) {
+                throw_serialization_error("SerializationInfo entry type is not a runtime Type.");
+            }
+            entry_values.push_back(values->data[i]);
+            wire_types.push_back(describe_type_for_wire(eti, nullptr));
+        }
+
+        std::string class_name;
+        std::string asm_name;
+        class_name = clr_name_of_ti(ti, &asm_name);
+        bool is_sys = is_corelib_asm_name(asm_name.c_str());
+        if (!is_sys) ensure_library(asm_name);
+        for (const auto& tw : wire_types) {
+            if (tw.btype == kBinClass && !tw.asm_name.empty()) ensure_library(tw.asm_name);
+        }
+
+        auto mit = info_class_meta_id.find(ti);
+        if (mit != info_class_meta_id.end()) {
+            w.write_u8(kRecClassWithId);
+            w.write_i32(oid);
+            w.write_i32(mit->second);
+        } else {
+            info_class_meta_id[ti] = oid;
+            w.write_u8(is_sys ? kRecSystemClassWithMembersAndTypes : kRecClassWithMembersAndTypes);
+            w.write_i32(oid);
+            w.write_lps(class_name);
+            w.write_i32(count);
+            for (const auto& name : entry_names) w.write_lps(name);
+            for (const auto& tw : wire_types) w.write_u8(static_cast<uint8_t>(tw.btype));
+            for (const auto& tw : wire_types) write_additional_type_info(tw);
+            if (!is_sys) w.write_i32(ensure_library(asm_name));
+        }
+
+        for (int32_t i = 0; i < count; ++i) {
+            const TypeInfoWire& tw = wire_types[static_cast<size_t>(i)];
+            Dn2CppObject* val = entry_values[static_cast<size_t>(i)];
+            if (tw.btype == kBinPrimitive) {
+                if (!val) {
+                    throw_serialization_error("Null value for a primitive SerializationInfo entry.");
+                }
+                uint8_t raw[16] = {};
+                read_boxed_primitive(val, tw.prim, raw);
+                w.write_prim_value(tw.prim, raw);
+            } else if (tw.btype == kBinString) {
+                write_string_inline_or_ref(static_cast<Dn2CppString*>(val));
+            } else if (tw.btype == kBinObject) {
+                write_object_slot(val, depth + 1);
+            } else if (!val) {
+                w.write_u8(kRecObjectNull);
+            } else {
+                int32_t child_id = assign_or_enqueue(val);
+                w.write_u8(kRecMemberReference);
+                w.write_i32(child_id);
+            }
+        }
+    }
+
+    void write_surrogate_class_record(int32_t oid, Dn2CppObject* obj, Dn2CppObject* surrogate, int depth) {
+        if (!obj || !obj->type || !surrogate || !surrogate->type) {
+            throw_serialization_error("Invalid surrogate serialization target.");
+        }
+        const Dn2CppTypeInfo* ti = obj->type;
+        Dn2CppMethodInfo gom{};
+        if (!find_reflection_method(surrogate->type, "GetObjectData", 3, &gom)) {
+            throw_serialization_error("ISerializationSurrogate.GetObjectData has no compiled body in this build.");
+        }
+        Dn2CppObject* info = surr.new_serialization_info(ti);
+        roots.add(info);
+        Dn2CppObject* args[3] = {obj, info, surr.context_box};
+        reflection_invoke(&gom, surrogate, args, nullptr);
+        write_info_class_record(oid, ti, info, depth);
+    }
+
+    void write_iserializable_class_record(int32_t oid, Dn2CppObject* obj, int depth) {
+        if (!obj || !obj->type) {
+            throw_serialization_error("Invalid ISerializable serialization target.");
+        }
+        const Dn2CppTypeInfo* ti = obj->type;
+        Dn2CppMethodInfo god{};
+        if (!find_reflection_method(ti, "GetObjectData", 2, &god)) {
+            throw_serialization_error_str("ISerializable.GetObjectData has no compiled body for type '" +
+                                          clr_name_of_ti(ti, nullptr) + "'.");
+        }
+        Dn2CppObject* info = surr.new_serialization_info(ti);
+        roots.add(info);
+        Dn2CppObject* args[2] = {info, surr.context_box};
+        reflection_invoke(&god, obj, args, nullptr);
+        write_info_class_record(oid, ti, info, depth);
+    }
+
+    // A reference type with no payload (e.g. a stateless BCL comparer whose closed generic
+    // instantiation has no RadicalClassDesc) carries no members beyond its header.
+    void write_empty_class_record(int32_t oid, const Dn2CppTypeInfo* ti) {
+        std::string asm_name;
+        std::string class_name = clr_name_of_ti(ti, &asm_name);
+        bool is_sys = is_corelib_asm_name(asm_name.c_str());
+        if (!is_sys) ensure_library(asm_name);
+        auto mit = info_class_meta_id.find(ti);
+        if (mit != info_class_meta_id.end()) {
+            w.write_u8(kRecClassWithId);
+            w.write_i32(oid);
+            w.write_i32(mit->second);
+            return;
+        }
+        info_class_meta_id[ti] = oid;
+        w.write_u8(is_sys ? kRecSystemClassWithMembersAndTypes : kRecClassWithMembersAndTypes);
+        w.write_i32(oid);
+        w.write_lps(class_name);
+        w.write_i32(0);
+        if (!is_sys) w.write_i32(ensure_library(asm_name));
     }
 
     void write_class_record(int32_t oid, const RadicalClassDesc* cd, const uint8_t* data_ptr, bool is_boxed,
@@ -1443,8 +1828,15 @@ struct NrbfSerializer {
                     if (!fcd) {
                         throw_serialization_error_str(std::string("Missing metadata for value-type field '") + sf.wire_name + "'.");
                     }
-                    int32_t inline_oid = next_inline_id--;
-                    write_class_record(inline_oid, fcd, field_ptr, false, depth + 1);
+                    if (surr.get(sf.field_ti)) {
+                        Dn2CppObject* box = dn2cpp_box_by_handle(sf.field_ti, field_ptr);
+                        int32_t child_id = assign_or_enqueue(box);
+                        w.write_u8(kRecMemberReference);
+                        w.write_i32(child_id);
+                    } else {
+                        int32_t inline_oid = next_inline_id--;
+                        write_class_record(inline_oid, fcd, field_ptr, false, depth + 1);
+                    }
                 }
             } else {
                 Dn2CppObject* o = nullptr;
@@ -1477,6 +1869,13 @@ struct NrbfSerializer {
         const RadicalClassDesc* vcd = meta_index().find_by_ti(nl.value_ti);
         if (!vcd) {
             throw_serialization_error("Missing metadata for Nullable<T> underlying value type.");
+        }
+        if (surr.get(nl.value_ti)) {
+            Dn2CppObject* box = dn2cpp_box_by_handle(nl.value_ti, val_ptr);
+            int32_t child_id = assign_or_enqueue(box);
+            w.write_u8(kRecMemberReference);
+            w.write_i32(child_id);
+            return;
         }
         int32_t inline_oid = next_inline_id--;
         write_class_record(inline_oid, vcd, val_ptr, false, depth);
@@ -1638,6 +2037,11 @@ struct NrbfSerializer {
                     const uint8_t* elem_ptr = data + static_cast<size_t>(i) * static_cast<size_t>(stride);
                     if (is_nullable) {
                         write_nullable_inline(nl, elem_ptr, 1);
+                    } else if (surr.get(elem_ti)) {
+                        Dn2CppObject* box = dn2cpp_box_by_handle(elem_ti, elem_ptr);
+                        int32_t child_id = assign_or_enqueue(box);
+                        w.write_u8(kRecMemberReference);
+                        w.write_i32(child_id);
                     } else {
                         int32_t inline_oid = next_inline_id--;
                         write_class_record(inline_oid, elem_cd, elem_ptr, false, 1);
@@ -1721,6 +2125,11 @@ struct NrbfSerializer {
                 const uint8_t* elem_ptr = data + static_cast<size_t>(i) * static_cast<size_t>(stride);
                 if (is_nullable) {
                     write_nullable_inline(nl, elem_ptr, 1);
+                } else if (surr.get(elem_ti)) {
+                    Dn2CppObject* box = dn2cpp_box_by_handle(elem_ti, elem_ptr);
+                    int32_t child_id = assign_or_enqueue(box);
+                    w.write_u8(kRecMemberReference);
+                    w.write_i32(child_id);
                 } else {
                     int32_t inline_oid = next_inline_id--;
                     write_class_record(inline_oid, elem_cd, elem_ptr, false, 1);
@@ -1782,33 +2191,41 @@ struct NrbfSerializer {
         w.write_i32(1);
         w.write_i32(0);
 
-        if (graph->type == &dn2cpp_string_type) {
-            auto* s = static_cast<Dn2CppString*>(graph);
-            w.write_u8(kRecBinaryObjectString);
-            w.write_i32(root_id);
-            w.write_lps(utf16_to_utf8(s->chars, s->length));
-        } else if (NrbfPrimitiveType p = prim_from_ti(graph->type); p != kPrimNone) {
-            write_boxed_primitive_root(root_id, graph, p);
-        } else {
-            work_queue.emplace_back(root_id, roots.add(graph));
-            while (!work_queue.empty()) {
-                auto [oid, ridx] = work_queue.front();
-                work_queue.pop_front();
-                Dn2CppObject* obj = roots.get(ridx);
-                if (!obj || !obj->type) continue;
-                if ((obj->type->flags & DN2CPP_TF_ARRAY) != 0) {
-                    write_array_record(oid, obj);
-                } else if (obj->type == &dn2cpp_string_type) {
-                    auto* s = static_cast<Dn2CppString*>(obj);
-                    w.write_u8(kRecBinaryObjectString);
-                    w.write_i32(oid);
-                    w.write_lps(utf16_to_utf8(s->chars, s->length));
-                } else if (NrbfPrimitiveType bp = prim_from_ti(obj->type); bp != kPrimNone) {
-                    write_boxed_primitive_root(oid, obj, bp);
-                } else {
-                    const RadicalClassDesc* cd = meta_index().find_by_ti(obj->type);
-                    write_class_record(oid, cd, reinterpret_cast<const uint8_t*>(obj), true, 0);
+        work_queue.emplace_back(root_id, roots.add(graph));
+        while (!work_queue.empty()) {
+            auto [oid, ridx] = work_queue.front();
+            work_queue.pop_front();
+            Dn2CppObject* obj = roots.get(ridx);
+            if (!obj || !obj->type) continue;
+            if ((obj->type->flags & DN2CPP_TF_ARRAY) != 0) {
+                write_array_record(oid, obj);
+            } else if (obj->type == &dn2cpp_string_type) {
+                auto* s = static_cast<Dn2CppString*>(obj);
+                w.write_u8(kRecBinaryObjectString);
+                w.write_i32(oid);
+                w.write_lps(utf16_to_utf8(s->chars, s->length));
+            } else if (NrbfPrimitiveType bp = prim_from_ti(obj->type); bp != kPrimNone) {
+                write_boxed_primitive_root(oid, obj, bp);
+            } else if (Dn2CppObject* surrogate = surr.get(obj->type)) {
+                write_surrogate_class_record(oid, obj, surrogate, 0);
+            } else if ((obj->type->flags & DN2CPP_TF_VALUETYPE) == 0 &&
+                       type_implements(obj->type, "System.Runtime.Serialization.ISerializable")) {
+                write_iserializable_class_record(oid, obj, 0);
+            } else {
+                const RadicalClassDesc* cd = meta_index().find_by_ti(obj->type);
+                if (!cd) {
+                    int32_t isz = obj->type->instanceSize;
+                    if ((obj->type->flags & DN2CPP_TF_VALUETYPE) == 0 && isz > 0 &&
+                        isz <= static_cast<int32_t>(sizeof(Dn2CppObject))) {
+                        write_empty_class_record(oid, obj->type);
+                        continue;
+                    }
+                    std::string asm_name;
+                    std::string type_name = clr_name_of_ti(obj->type, &asm_name);
+                    throw_serialization_error_str("Missing metadata for serialized object of type '" + type_name +
+                                                  "' from '" + asm_name + "'.");
                 }
+                write_class_record(oid, cd, reinterpret_cast<const uint8_t*>(obj), true, 0);
             }
         }
 
@@ -1835,6 +2252,7 @@ struct NrbfClassMeta {
     int32_t library_id = 0;
     std::vector<NrbfMemberSpec> members;
     const RadicalClassDesc* resolved_cd = nullptr;
+    const Dn2CppTypeInfo* resolved_ti = nullptr;
     NrbfPrimitiveType primitive_wrapper = kPrimNone;
 };
 
@@ -1844,6 +2262,22 @@ struct PendingFixup {
     int32_t ref_id = 0;
     const Dn2CppTypeInfo* expected_ti = nullptr;
     bool unbox_to_value = false;
+    bool info_job = false;
+};
+
+struct PendingUnboxFixup {
+    int32_t oid = 0;
+    uint8_t* dst = nullptr;
+    const Dn2CppTypeInfo* target_ti = nullptr;
+};
+
+struct PendingInfoObject {
+    int32_t oid = 0;
+    const Dn2CppTypeInfo* ti = nullptr;
+    std::shared_ptr<NrbfClassMeta> meta;
+    Dn2CppObject* placeholder = nullptr;
+    Dn2CppObject* surrogate = nullptr;  // null: ISerializable object
+    std::vector<Dn2CppObject*> values;
 };
 
 struct NrbfDeserializer {
@@ -1854,8 +2288,54 @@ struct NrbfDeserializer {
     std::unordered_map<int32_t, std::shared_ptr<NrbfClassMeta>> class_metas;
     std::unordered_map<int32_t, int32_t> id_to_root;
     std::vector<PendingFixup> fixups;
+    std::vector<PendingUnboxFixup> unbox_fixups;
+    std::vector<std::unique_ptr<PendingInfoObject>> pending_info;
+    NrbfSurrogateContext surr;
 
-    explicit NrbfDeserializer(Dn2CppObject* stream) : r(stream, roots) {}
+    NrbfDeserializer(Dn2CppObject* stream, Dn2CppObject* formatter) : r(stream, roots) {
+        surr.init(formatter, roots);
+    }
+
+    // dn2cpp mints one stateless singleton per EqualityComparer<T>.Default, named
+    // "System.Collections.Generic.DefaultEqualityComparer<Arg>". It is not a CLR type
+    // reflection can look up, so recover the singleton from the interface instance instead.
+    Dn2CppObject* try_default_equality_comparer(const std::string& class_name) {
+        static const char kPrefix[] = "System.Collections.Generic.DefaultEqualityComparer<";
+        size_t plen = sizeof(kPrefix) - 1;
+        if (class_name.size() <= plen + 1 || class_name.compare(0, plen, kPrefix) != 0 ||
+            class_name.back() != '>') {
+            return nullptr;
+        }
+        std::string arg = class_name.substr(plen, class_name.size() - plen - 1);
+        const char* arg_asm[] = {"mscorlib", "System.Private.CoreLib"};
+        const Dn2CppTypeInfo* generic_itf = nullptr;
+        for (const char* a : arg_asm) {
+            std::string iface = "System.Collections.Generic.IEqualityComparer`1[[" + arg + ", " + a + "]]";
+            Dn2CppString* name = utf8_to_dn2cpp_string(iface.data(), iface.size());
+            if (Dn2CppType* t = dn2cpp_type_get_by_name(name, 0)) {
+                generic_itf = dn2cpp_type_info_or_null(t);
+                if (generic_itf) break;
+            }
+        }
+        if (!generic_itf) return nullptr;
+        const Dn2CppTypeInfo* nongeneric = find_type_by_registry_name("System.Collections.IEqualityComparer");
+        return dn2cpp_default_equality_comparer(nullptr, generic_itf, nongeneric);
+    }
+
+    const Dn2CppTypeInfo* resolve_named_type(const std::string& class_name, const std::string& asm_name) {
+        const std::string asm_short = asm_name.empty() ? std::string("mscorlib") : asm_name;
+        if (const RadicalClassDesc* cd = meta_index().find_by_name(class_name, asm_short)) {
+            if (cd->ti) return cd->ti;
+        }
+        if (const Dn2CppTypeInfo* ti = meta_index().resolve_type_info(class_name, asm_short)) return ti;
+        if (std::strchr(class_name.c_str(), '[') || std::strchr(class_name.c_str(), '`')) {
+            Dn2CppString* ns = utf8_to_dn2cpp_string(class_name.data(), class_name.size());
+            if (Dn2CppType* t = dn2cpp_type_get_by_name(ns, 0)) {
+                return dn2cpp_type_info_or_null(t);
+            }
+        }
+        return nullptr;
+    }
 
     void register_object(int32_t oid, Dn2CppObject* obj) {
         if (oid != 0 && id_to_root.find(oid) != id_to_root.end()) {
@@ -1927,6 +2407,13 @@ struct NrbfDeserializer {
         }
         if (meta.primitive_wrapper == kPrimNone) {
             meta.resolved_cd = meta_index().find_by_name(meta.class_name, lib);
+            if (meta.resolved_cd && meta.resolved_cd->ti) {
+                meta.resolved_ti = meta.resolved_cd->ti;
+            } else {
+                meta.resolved_ti = resolve_named_type(meta.class_name, lib);
+            }
+        } else {
+            meta.resolved_ti = ti_from_prim(meta.primitive_wrapper);
         }
         return meta;
     }
@@ -2079,7 +2566,7 @@ struct NrbfDeserializer {
         }
         if (p != kPrimNone) {
             uint8_t raw[16] = {};
-            NrbfSerializer::read_boxed_primitive(box, p, raw);
+            read_boxed_primitive(box, p, raw);
             std::memcpy(dst, raw, static_cast<size_t>(prim_storage_size(p)));
             return;
         }
@@ -2145,6 +2632,163 @@ struct NrbfDeserializer {
         Dn2CppObject* box = dn2cpp_array_box_element(ti, raw, prim_storage_size(p), false);
         register_object(oid, box);
         return box;
+    }
+
+    const Dn2CppTypeInfo* member_type_for_spec(const NrbfMemberSpec& m) {
+        switch (m.btype) {
+            case kBinPrimitive:
+                return ti_from_prim(m.prim);
+            case kBinString:
+                return &dn2cpp_string_type;
+            case kBinObject:
+                return &dn2cpp_object_type;
+            case kBinSystemClass:
+                return resolve_named_type(m.class_name, "mscorlib");
+            case kBinClass:
+                return resolve_named_type(m.class_name, library_name_for(m.library_id));
+            case kBinObjectArray:
+                return dn2cpp_array_ti(&dn2cpp_object_type, 1, false);
+            case kBinStringArray:
+                return dn2cpp_array_ti(&dn2cpp_string_type, 1, false);
+            case kBinPrimitiveArray: {
+                const Dn2CppTypeInfo* elem = ti_from_prim(m.prim);
+                return elem ? dn2cpp_array_ti(elem, 1, false) : nullptr;
+            }
+            default:
+                return nullptr;
+        }
+    }
+
+    void read_member_value_into_slot(const NrbfMemberSpec& m, Dn2CppObject** slot, int depth) {
+        if (depth > kMaxRecursionDepth) {
+            throw_serialization_error("NRBF stream exceeds maximum recursion depth.");
+        }
+        if (m.btype == kBinPrimitive) {
+            uint8_t raw[16] = {};
+            r.read_prim_raw(m.prim, raw);
+            const Dn2CppTypeInfo* pti = ti_from_prim(m.prim);
+            if (!pti) throw_serialization_error("Invalid primitive member type in SerializationInfo data.");
+            Dn2CppObject* box = dn2cpp_array_box_element(pti, raw, prim_storage_size(m.prim), false);
+            *slot = box;
+            if (box) roots.add(box);
+            return;
+        }
+        uint8_t rt = r.read_u8();
+        while (rt == kRecBinaryLibrary) {
+            int32_t lib_id = r.read_i32();
+            libraries[lib_id] = r.read_lps();
+            rt = r.read_u8();
+        }
+        if (rt == kRecObjectNull) {
+            *slot = nullptr;
+            return;
+        }
+        if (rt == kRecMemberReference) {
+            int32_t ref_id = r.read_i32();
+            fixups.push_back(PendingFixup{-1, reinterpret_cast<uint8_t*>(slot), ref_id, nullptr, false, true});
+            return;
+        }
+        Dn2CppObject* value = read_record_after_tag(rt, depth + 1, false);
+        *slot = value;
+        if (value) roots.add(value);
+    }
+
+    // Sized value slots are allocated before reading so MemberReference fixups can target them
+    // without being invalidated by vector growth; construction is deferred until every record
+    // (including forward-referenced children) has been read.
+    Dn2CppObject* begin_info_object(const std::shared_ptr<NrbfClassMeta>& meta_sp, int32_t oid,
+                                    Dn2CppObject* surrogate, int depth) {
+        const Dn2CppTypeInfo* ti = meta_sp->resolved_ti;
+        if (!ti) {
+            throw_serialization_error_str("Unable to resolve serialization type '" + meta_sp->class_name + "'.");
+        }
+        Dn2CppObject* placeholder = nullptr;
+        if (surrogate && (ti->flags & DN2CPP_TF_VALUETYPE) != 0) {
+            size_t payload = ti->instanceSize > 0 ? static_cast<size_t>(ti->instanceSize) : 1u;
+            std::vector<uint8_t> raw(payload, 0);
+            placeholder = dn2cpp_box_by_handle(ti, raw.data());
+        } else {
+            size_t inst_sz = ti->instanceSize > 0 ? static_cast<size_t>(ti->instanceSize) : sizeof(Dn2CppObject);
+            if (inst_sz < sizeof(Dn2CppObject)) inst_sz = sizeof(Dn2CppObject);
+            placeholder = static_cast<Dn2CppObject*>(dn2cpp_alloc(inst_sz));
+            placeholder->type = ti;
+        }
+
+        auto job = std::make_unique<PendingInfoObject>();
+        PendingInfoObject* raw = job.get();
+        raw->oid = oid;
+        raw->ti = ti;
+        raw->meta = meta_sp;
+        raw->placeholder = placeholder;
+        raw->surrogate = surrogate;
+        raw->values.assign(meta_sp->members.size(), nullptr);
+        pending_info.push_back(std::move(job));
+        register_object(oid, placeholder);
+        for (size_t i = 0; i < meta_sp->members.size(); ++i) {
+            read_member_value_into_slot(meta_sp->members[i], &raw->values[i], depth + 1);
+        }
+        return placeholder;
+    }
+
+    void complete_info_object(PendingInfoObject& job) {
+        const Dn2CppTypeInfo* ti = job.ti;
+        Dn2CppObject* info = surr.new_serialization_info(ti);
+        roots.add(info);
+        Dn2CppMethodInfo add{};
+        if (!find_reflection_method(info->type, "AddValue", 3, &add)) {
+            throw_serialization_error("SerializationInfo.AddValue has no compiled body in this build.");
+        }
+        for (size_t i = 0; i < job.meta->members.size(); ++i) {
+            const NrbfMemberSpec& m = job.meta->members[i];
+            const Dn2CppTypeInfo* mti = member_type_for_spec(m);
+            if (!mti) {
+                throw_serialization_error_str("Unable to resolve SerializationInfo member type '" + m.class_name + "'.");
+            }
+            Dn2CppString* name_s = utf8_to_dn2cpp_string(m.name.data(), m.name.size());
+            Dn2CppObject* args[3];
+            args[0] = reinterpret_cast<Dn2CppObject*>(name_s);
+            args[1] = job.values[i];
+            args[2] = reinterpret_cast<Dn2CppObject*>(dn2cpp_get_type_from_handle(mti));
+            reflection_invoke(&add, info, args, nullptr);
+        }
+
+        if (job.surrogate) {
+            Dn2CppMethodInfo sod{};
+            if (!find_reflection_method(job.surrogate->type, "SetObjectData", 4, &sod)) {
+                throw_serialization_error("ISerializationSurrogate.SetObjectData has no compiled body in this build.");
+            }
+            Dn2CppObject* args[4] = {job.placeholder, info, surr.context_box, surr.selector};
+            Dn2CppObject* replacement = reflection_invoke(&sod, job.surrogate, args, nullptr);
+            Dn2CppObject* result = replacement ? replacement : job.placeholder;
+            if (result != job.placeholder) {
+                id_to_root[job.oid] = roots.add(result);
+            }
+            return;
+        }
+
+        const Dn2CppTypeInfo* siti =
+            find_type_by_registry_name("System.Runtime.Serialization.SerializationInfo");
+        const Dn2CppTypeInfo* scti =
+            surr.context_box ? surr.context_box->type
+                             : find_type_by_registry_name("System.Runtime.Serialization.StreamingContext");
+        Dn2CppMethodInfo ctor{};
+        if (!find_reflection_ctor(ti, 2, siti, scti, &ctor) &&
+            !find_reflection_method(ti, ".ctor", 2, &ctor)) {
+            throw_serialization_error_str("ISerializable constructor has no compiled body for type '" +
+                                          clr_name_of_ti(ti, nullptr) + "'.");
+        }
+        Dn2CppObject* cargs[2] = {info, surr.context_box};
+        reflection_invoke(&ctor, job.placeholder, cargs, nullptr);
+
+        if (type_implements(ti, "System.Runtime.Serialization.IDeserializationCallback")) {
+            Dn2CppMethodInfo od{};
+            if (!find_reflection_method(ti, "OnDeserialization", 1, &od)) {
+                throw_serialization_error_str("IDeserializationCallback.OnDeserialization has no compiled body for type '" +
+                                              clr_name_of_ti(ti, nullptr) + "'.");
+            }
+            Dn2CppObject* oargs[1] = {nullptr};
+            reflection_invoke(&od, job.placeholder, oargs, nullptr);
+        }
     }
 
     void read_class_members_into(const NrbfClassMeta& meta, const RadicalClassDesc* cd, uint8_t* data_ptr,
@@ -2252,6 +2896,13 @@ struct NrbfDeserializer {
                 Dn2CppObject* box = read_primitive_wrapper_object(oid, *meta_sp, depth + 1);
                 store_unboxed_value(target_ti, dst, box);
                 return;
+            }
+            if (meta_sp->resolved_ti) {
+                if (Dn2CppObject* surrogate = surr.get(meta_sp->resolved_ti)) {
+                    begin_info_object(meta_sp, oid, surrogate, depth + 1);
+                    unbox_fixups.push_back(PendingUnboxFixup{oid, dst, target_ti});
+                    return;
+                }
             }
 
             NullableLayout nl{};
@@ -2378,10 +3029,36 @@ struct NrbfDeserializer {
         if (meta_sp->primitive_wrapper != kPrimNone) {
             return read_primitive_wrapper_object(oid, *meta_sp, depth);
         }
+        if (meta_sp->resolved_ti) {
+            if (Dn2CppObject* surrogate = surr.get(meta_sp->resolved_ti)) {
+                return begin_info_object(meta_sp, oid, surrogate, depth);
+            }
+            if ((meta_sp->resolved_ti->flags & DN2CPP_TF_VALUETYPE) == 0 &&
+                type_implements(meta_sp->resolved_ti, "System.Runtime.Serialization.ISerializable")) {
+                return begin_info_object(meta_sp, oid, nullptr, depth);
+            }
+        }
 
         const RadicalClassDesc* cd = meta_sp->resolved_cd;
         if (!cd) {
             if (!allow_unresolved) {
+                const Dn2CppTypeInfo* ti = meta_sp->resolved_ti;
+                if (meta_sp->members.empty()) {
+                    if (Dn2CppObject* eq = try_default_equality_comparer(meta_sp->class_name)) {
+                        register_object(oid, eq);
+                        return eq;
+                    }
+                    if (ti && (ti->flags & DN2CPP_TF_VALUETYPE) == 0) {
+                        int32_t isz = ti->instanceSize;
+                        if (isz < static_cast<int32_t>(sizeof(Dn2CppObject))) {
+                            isz = static_cast<int32_t>(sizeof(Dn2CppObject));
+                        }
+                        auto* obj = static_cast<Dn2CppObject*>(dn2cpp_alloc(static_cast<size_t>(isz)));
+                        obj->type = ti;
+                        register_object(oid, obj);
+                        return obj;
+                    }
+                }
                 throw_serialization_error_str("Unable to resolve serialized type '" + meta_sp->class_name + "'.");
             }
             read_class_members_into(*meta_sp, nullptr, nullptr, false, -1, depth + 1);
@@ -2750,12 +3427,33 @@ struct NrbfDeserializer {
             if (!first_obj && obj) first_obj = obj;
         }
 
+        // Surrogate/ISerializable objects need their member values before SetObjectData or the
+        // serialization constructor can run, so first fill those slots now that every record has an ID,
+        // then construct every pending info object (which may replace an object mapping).
+        for (const auto& fix : fixups) {
+            if (!fix.info_job) continue;
+            auto it = id_to_root.find(fix.ref_id);
+            if (it == id_to_root.end()) {
+                throw_serialization_error("NRBF stream contains unresolved object reference.");
+            }
+            Dn2CppObject* target = roots.get(it->second);
+            std::memcpy(fix.slot_ptr, &target, sizeof(target));
+        }
+        for (auto& job : pending_info) complete_info_object(*job);
+        for (const auto& uf : unbox_fixups) {
+            auto it = id_to_root.find(uf.oid);
+            if (it == id_to_root.end()) {
+                throw_serialization_error("NRBF stream contains unresolved object reference.");
+            }
+            store_unboxed_value(uf.target_ti, uf.dst, roots.get(it->second));
+        }
+
         // Resolve all deferred references in two passes: reference slots first so boxed structs
         // with forward reference fields are populated before any unbox copy runs.
         for (int pass = 0; pass < 2; ++pass) {
             bool want_unbox = (pass == 1);
             for (const auto& fix : fixups) {
-                if (fix.unbox_to_value != want_unbox) continue;
+                if (fix.info_job || fix.unbox_to_value != want_unbox) continue;
                 auto it = id_to_root.find(fix.ref_id);
                 if (it == id_to_root.end()) {
                     throw_serialization_error("NRBF stream contains unresolved object reference.");
@@ -2794,17 +3492,26 @@ struct NrbfDeserializer {
 
 extern "C" {
 
-RADICAL_DN2CPP_EXPORT void dn2cpp_radical_bf_serialize(Dn2CppObject* stream, Dn2CppObject* graph) {
+RADICAL_DN2CPP_EXPORT void dn2cpp_radical_bf_serialize_ex(Dn2CppObject* formatter, Dn2CppObject* stream,
+                                                          Dn2CppObject* graph) {
     if (!stream) dn2cpp_throw_argument_null_param("serializationStream");
     if (!graph) dn2cpp_throw_argument_null_param("graph");
-    NrbfSerializer ser(stream);
+    NrbfSerializer ser(stream, formatter);
     ser.serialize(graph);
 }
 
-RADICAL_DN2CPP_EXPORT Dn2CppObject* dn2cpp_radical_bf_deserialize(Dn2CppObject* stream) {
+RADICAL_DN2CPP_EXPORT Dn2CppObject* dn2cpp_radical_bf_deserialize_ex(Dn2CppObject* formatter, Dn2CppObject* stream) {
     if (!stream) dn2cpp_throw_argument_null_param("serializationStream");
-    NrbfDeserializer de(stream);
+    NrbfDeserializer de(stream, formatter);
     return de.deserialize();
+}
+
+RADICAL_DN2CPP_EXPORT void dn2cpp_radical_bf_serialize(Dn2CppObject* stream, Dn2CppObject* graph) {
+    dn2cpp_radical_bf_serialize_ex(nullptr, stream, graph);
+}
+
+RADICAL_DN2CPP_EXPORT Dn2CppObject* dn2cpp_radical_bf_deserialize(Dn2CppObject* stream) {
+    return dn2cpp_radical_bf_deserialize_ex(nullptr, stream);
 }
 
 }  // extern "C"

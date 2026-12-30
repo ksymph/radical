@@ -206,8 +206,12 @@ extern "C" RADICAL_DN2CPP_COLD_NOINLINE void* dn2cpp_radical_resolve_icall_slot(
     std::atomic<void*>* slot, const char* name);
 
 // Clean-room MS-NRBF BinaryFormatter entry points (runtime/dn2cpp/dn2cpp_nrbf.cpp).
+// The _ex forms receive the BinaryFormatter instance so its SurrogateSelector and context are honoured;
+// the two-argument forms remain for callers built against the pre-surrogate ABI.
 extern "C" void dn2cpp_radical_bf_serialize(Dn2CppObject* stream, Dn2CppObject* graph);
 extern "C" Dn2CppObject* dn2cpp_radical_bf_deserialize(Dn2CppObject* stream);
+extern "C" void dn2cpp_radical_bf_serialize_ex(Dn2CppObject* formatter, Dn2CppObject* stream, Dn2CppObject* graph);
+extern "C" Dn2CppObject* dn2cpp_radical_bf_deserialize_ex(Dn2CppObject* formatter, Dn2CppObject* stream);
 
 // Provided by generated epilogue (generated.cpp).
 extern "C" void dn2cpp_radical_bootstrap_generated();

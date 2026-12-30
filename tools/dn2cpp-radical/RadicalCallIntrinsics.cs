@@ -127,7 +127,7 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
                 sb.Append("(void)(").Append(headers.Expr).Append("); ");
             if (isCallvirt)
                 sb.Append("dn2cpp_null_check(_bf_self); ");
-            sb.Append("dn2cpp_radical_bf_serialize(_bf_stream, _bf_graph); }");
+            sb.Append("dn2cpp_radical_bf_serialize_ex(_bf_self, _bf_stream, _bf_graph); }");
             mc.Emit(sb.ToString());
             return;
         }
@@ -145,7 +145,7 @@ internal sealed class RadicalCallIntrinsics : ICallIntrinsics
                 sb.Append("(void)(").Append(handler.Expr).Append("); ");
             if (isCallvirt)
                 sb.Append("dn2cpp_null_check(_bf_self); ");
-            sb.Append("return dn2cpp_radical_bf_deserialize(_bf_stream); }())");
+            sb.Append("return dn2cpp_radical_bf_deserialize_ex(_bf_self, _bf_stream); }())");
             mc.Push(StackKind.Ref, "Dn2CppObject*", sb.ToString());
         }
     }
