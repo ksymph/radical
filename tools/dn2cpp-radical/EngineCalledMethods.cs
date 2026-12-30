@@ -50,5 +50,13 @@ internal static class EngineCalledMethods
         "UnityEngine.Tilemaps.TileBase::GetTileAnimationDataRef",
         "UnityEngine.Tilemaps.ITilemap::SetTilemapInstance",
         "UnityEngine.Tilemaps.ITilemap::CreateInstanceFromTilemap",
+        // runtime/dn2cpp/dn2cpp_nrbf.cpp: BinaryFormatter surrogate serialization. The runtime's MS-NRBF
+        // implementation asks the formatter's selector for surrogates and builds/reads SerializationInfo
+        // entries through these BCL methods; nothing in IL reaches them once BinaryFormatter is intercepted.
+        "System.Runtime.Serialization.SurrogateSelector::GetSurrogate",
+        "System.Runtime.Serialization.FormatterConverter::.ctor",
+        "System.Runtime.Serialization.SerializationInfo::.ctor",
+        "System.Runtime.Serialization.SerializationInfo::AddValue",
+        "System.Runtime.Serialization.SerializationInfo::GetValue",
     };
 }

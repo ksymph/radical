@@ -576,6 +576,22 @@ internal sealed class RadicalBackend : IEmitBackend
         return false;
     }
 
+    // A BCL ISerializable/IDeserializationCallback member Radical's MS-NRBF runtime invokes by reflection.
+    private static bool IsBclSerializationMethod(ClassInfo cls, MethodInfo m, bool isSerializable,
+                                                 bool isDeserializationCallback)
+    {
+        var ps = m.Signature.ParameterTypes;
+        bool serializationPair = ps.Length == 2
+            && ClrFullNameOf(ps[0]) == "System.Runtime.Serialization.SerializationInfo"
+            && ClrFullNameOf(ps[1]) == "System.Runtime.Serialization.StreamingContext";
+        if (isSerializable && serializationPair
+            && (m.Name == "GetObjectData" || m.Name == ".ctor"))
+            return true;
+        if (isDeserializationCallback && m.Name == "OnDeserialization" && ps.Length == 1)
+            return true;
+        return false;
+    }
+
     private static TypeDesc UnwrapArrays(TypeDesc td)
     {
         while ((td.Kind == TypeKind.SZArray || td.Kind == TypeKind.MDArray) && td.Element is not null)
@@ -995,9 +1011,19 @@ internal sealed class RadicalBackend : IEmitBackend
             string asmName = cls.Module.AssemblyName ?? "";
             if (RadicalCallIntrinsics.IsCoreLibOrBcl(asmName))
             {
+                bool isBclSerializable = ImplementsInterface(cls, "System.Runtime.Serialization.ISerializable");
+                bool isBclDeserializationCallback =
+                    ImplementsInterface(cls, "System.Runtime.Serialization.IDeserializationCallback");
                 foreach (var m in cls.Methods.ToList())
                 {
                     if (!IsOpenGenericMethod(m) && m.Rva != 0 && IsNamedByRule(cls, m))
+                        yield return m;
+                    // Radical's MS-NRBF BinaryFormatter calls these by name for an ISerializable BCL object:
+                    // ISerializable.GetObjectData, its (SerializationInfo, StreamingContext) constructor, and
+                    // IDeserializationCallback.OnDeserialization. Intercepting BinaryFormatter means no IL
+                    // reaches them otherwise (Monster Sanctuary's save graph contains Dictionary<string,int>).
+                    if (!IsOpenGenericMethod(m) && m.Rva != 0 && IsBclSerializationMethod(cls, m, isBclSerializable,
+                            isBclDeserializationCallback))
                         yield return m;
                     // What il2cpp_runtime_invoke raises for a method without an invoker: its (string) constructor
                     // roots the class, so its type info is emitted and handed to the bridge.
