@@ -1681,8 +1681,23 @@ def dn2cpp_transpile(p, a):
     if not root_dll.is_file():
         sys.exit(f"dn2cpp: missing root assembly {root_dll}")
     refs = sorted(f for f in p.linked.glob("*.dll") if f.name.lower() != root_name.lower())
-    fw_dir = dotnet_framework_dir(p.dotnet, target_major=_dn2cpp_target_major(p.dn2cpp_project))
-    cmd = [p.dotnet, "--fx-version", fw_dir.name, p.dn2cpp_cli, root_dll, "-o", out / "cpp", "--auto-ref", "--no-ildiet"]
+    # A target BCL names the CoreLib the transpile emits. Without it --auto-ref adds the host
+    # runtime's CoreLib: on a Linux host that is the POSIX one (SystemNative_* P/Invokes), which a
+    # Vita build cannot link because the Vita runtime implements the Windows CoreLib P/Invokes.
+    # An explicit CoreLib in refs wins over --auto-ref (AssemblyLoadSet.Resolve only adds the host
+    # CoreLib when no target one is already loaded).
+    host_fw_dir = dotnet_framework_dir(p.dotnet, target_major=_dn2cpp_target_major(p.dn2cpp_project))
+    target_bcl = getattr(a, "dn2cpp_bcl", None)
+    if target_bcl:
+        fw_dir = Path(target_bcl).resolve()
+        corelib = fw_dir / "System.Private.CoreLib.dll"
+        if not corelib.is_file():
+            sys.exit(f"dn2cpp: --dn2cpp-bcl {fw_dir} has no System.Private.CoreLib.dll")
+        refs = [corelib] + refs
+    else:
+        fw_dir = host_fw_dir
+    cmd = [p.dotnet, "--fx-version", host_fw_dir.name, p.dn2cpp_cli, root_dll, "-o", out / "cpp",
+           "--auto-ref", "--no-ildiet"]
     if getattr(a, "dn2cpp_trim_reflection", False):
         cmd += ["--trim-reflection"]
     if getattr(a, "dn2cpp_no_root_all", False):
@@ -2763,6 +2778,10 @@ def parser(*, add_help=True):
                          f"{LINUX_ARCH}, {VITA_ARCH} and {SWITCH_ARCH})")
     ap.add_argument("--dn2cpp", help="dn2cpp checkout root for --backend dn2cpp (default: work/dn2cpp)")
     ap.add_argument("--dotnet", help=".NET 11 dotnet executable for --backend dn2cpp (default: work/dotnet11/dotnet)")
+    ap.add_argument("--dn2cpp-bcl", metavar="DIR",
+                    help="dn2cpp: target framework directory whose System.Private.CoreLib.dll the transpile "
+                         "emits, instead of the host runtime's (e.g. a Windows .NET runtime pack for a Vita "
+                         "build from a Linux host; the Vita runtime implements the Windows CoreLib P/Invokes)")
     ap.add_argument("--preserve-list", action="append", default=[], metavar="FILE",
                     help="dn2cpp: optional file listing reflection-targeted types/methods to root (repeatable)")
     ap.add_argument("--dn2cpp-trim-reflection", action="store_true",
