@@ -242,6 +242,7 @@ int main() {
             bool blob_u32 = false;
             bool has_player_subprograms = true;
             bool inline_params = false;
+            bool flat_2018 = false;
             bool omit_keyword_space = false;
             bool large_seg0 = false;
             bool both_subprog_lists = false;
@@ -278,6 +279,19 @@ int main() {
                     n(lvl + 4, "UInt32", "m_BlobIndex", 4);
                     vec_u32(lvl + 4, "m_GlobalKeywordIndices");
                     vec_u32(lvl + 4, "m_LocalKeywordIndices");
+                    n(lvl + 4, "SInt8", "m_GpuProgramType", 1, ser::kAlignFlag);
+                } else if (opts.flat_2018) {
+                    // Unity 2018.4 schema: flat m_SubPrograms with m_KeywordIndices (no global/local lists,
+                    // no m_KeywordNames on the shader; keyword indices name entries in the pass's m_NameIndices).
+                    n(lvl + 1, "vector", "m_SubPrograms");
+                    n(lvl + 2, "Array", "Array");
+                    n(lvl + 3, "int", "size", 4);
+                    n(lvl + 3, "SerializedSubProgram", "data");
+                    n(lvl + 4, "UInt32", "m_BlobIndex", 4);
+                    n(lvl + 4, "vector", "m_KeywordIndices");
+                    n(lvl + 5, "Array", "Array", -1, ser::kAlignFlag);
+                    n(lvl + 6, "int", "size", 4);
+                    n(lvl + 6, "UInt16", "data", 2);
                     n(lvl + 4, "SInt8", "m_GpuProgramType", 1, ser::kAlignFlag);
                 } else if (opts.has_player_subprograms) {
                     n(lvl + 1, "vector", "m_PlayerSubPrograms");
@@ -330,7 +344,7 @@ int main() {
             n(10, "Array", "Array", -1, ser::kAlignFlag);
             n(11, "int", "size", 4);
             n(11, "char", "data", 1);
-            if (opts.inline_params) {
+            if (opts.inline_params || opts.flat_2018) {
                 n(8, "map", "m_NameIndices");
                 n(9, "Array", "Array");
                 n(10, "int", "size", 4);
@@ -541,6 +555,14 @@ int main() {
                     put32(1); put32(5); put32(1); put32(9);
                     out.push_back(uint8_t(type)); align4();
                 }
+            } else if (opts.flat_2018) {
+                put32(2); put_str("_MainTex"); put32(19); put_str("_ALPHABLEND_ON"); put32(6);
+                // Each stage: 2 flat subprograms on blob 0, one with no keyword and one with pass name index 6.
+                for (int type : {15, 17}) {
+                    put32(2);
+                    put32(0); put32(0); align4(); out.push_back(uint8_t(type)); align4();
+                    put32(0); put32(1); put16(6); align4(); out.push_back(uint8_t(type)); align4();
+                }
             } else if (opts.has_player_subprograms) {
                 if (opts.both_subprog_lists) {
                     // Empty m_PlayerSubPrograms + non-empty legacy m_SubPrograms: must stay Unity 2021+ (not 2020).
@@ -621,6 +643,36 @@ int main() {
                 fast->subshaders[0].passes[0].vs.variants[0].keywords == std::vector<uint16_t>({0}) &&
                 fast->subshaders[0].passes[0].ps.variants[0].keywords == std::vector<uint16_t>({1});
             expect(pass_eq, "Shader FieldTable: nested tree (1 pass, 1 VS + 1 PS subprogram) matches Value walker");
+        }
+        // 5a2. Unity 2018.4 flat shader: m_KeywordIndices index the pass's m_NameIndices map because there is no
+        // shader-wide m_KeywordNames, so material keywords must still resolve to variant keyword names/ids.
+        {
+            TreeOpts opts;
+            opts.flat_2018 = true;
+            opts.omit_keyword_space = true;
+            opts.shader_name = "Particles/Standard Unlit";
+            ser::TypeTree tree = build_nested_shader_tree(opts);
+            std::vector<uint8_t> bytes = serialize_shader(opts);
+            auto shader = load_shader_bytes(tree, bytes.data(), bytes.size());
+            expect(shader && !shader->has_keyword_space && shader->active() &&
+                       shader->keyword_names == std::vector<std::string>({"_ALPHABLEND_ON"}),
+                   "Unity 2018 shader: flat m_KeywordIndices resolve through the pass m_NameIndices map");
+            if (shader && shader->active()) {
+                auto& pass = shader->active()->passes[0];
+                expect(pass.vs.variants.size() == 2 && pass.ps.variants.size() == 2 &&
+                           pass.vs.variants[0].keywords.empty() &&
+                           pass.vs.variants[1].keywords == std::vector<uint16_t>({0}) &&
+                           pass.ps.variants[0].keywords.empty() &&
+                           pass.ps.variants[1].keywords == std::vector<uint16_t>({0}),
+                       "Unity 2018 shader: pass keyword index 6 interns as _ALPHABLEND_ON in both stages");
+                const ProgramVariant* plain = select_variant(*shader, pass.vs, {});
+                const ProgramVariant* alpha = select_variant(*shader, pass.vs, {"_ALPHABLEND_ON"});
+                const ProgramVariant* alpha_ps = select_variant(*shader, pass.ps, {"_ALPHABLEND_ON"});
+                expect(plain && plain->keywords.empty() && alpha && alpha != plain &&
+                           alpha->keywords == std::vector<uint16_t>({0}) && alpha_ps &&
+                           alpha_ps->keywords == std::vector<uint16_t>({0}),
+                       "Unity 2018 shader: material keyword _ALPHABLEND_ON selects the keyword variant");
+            }
         }
         // 5b. Drifted m_KeywordFlags (vector<SInt32>) falls back to Value walker and preserves keyword_flags.
         {

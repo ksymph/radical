@@ -1004,20 +1004,28 @@ void inject_cg_prepass_final_light_params(ProgramVariant& pv, const CgProgram& c
     pv.cbs.push_back(std::move(syn));
 }
 
-// In 2020 the keyword indices refer to this pass's name table, not a shader-wide list.
+// Adds the keyword named at `raw_index` in a pass's m_NameIndices table to the shader-wide keyword list, returning
+// its id (or -1 when the index has no name). Used before m_KeywordNames existed (Unity 2018/2019.2) and for 2020.3+'s
+// global/local keyword index lists: there the indices refer to this pass's name table, not a shader-wide list.
+template <class NameMap>
+int intern_pass_keyword(int raw_index, bool local, const NameMap& names, ShaderData& data) {
+    auto name = names.find(raw_index);
+    if (name == names.end()) return -1;
+    auto& keys = data.keyword_names;
+    size_t id = std::find(keys.begin(), keys.end(), name->second) - keys.begin();
+    if (id > UINT16_MAX) return -1;
+    if (id == keys.size()) {
+        keys.push_back(name->second);
+        data.keyword_flags.push_back(local ? 1 : 0);
+    }
+    return int(id);
+}
+
 void read_pass_keywords(V indices, bool local, const std::map<int, std::string>& names, ShaderData& data,
                         std::vector<uint16_t>& keywords) {
     for (size_t i = 0; i < indices.size(); i++) {
-        auto name = names.find(int(indices.at(i).i()));
-        if (name == names.end()) continue;
-        auto& keys = data.keyword_names;
-        size_t id = std::find(keys.begin(), keys.end(), name->second) - keys.begin();
-        if (id > UINT16_MAX) continue;
-        if (id == keys.size()) {
-            keys.push_back(name->second);
-            data.keyword_flags.push_back(local ? 1 : 0);
-        }
-        keywords.push_back(uint16_t(id));
+        const int id = intern_pass_keyword(int(indices.at(i).i()), local, names, data);
+        if (id >= 0) keywords.push_back(uint16_t(id));
     }
 }
 
@@ -1158,6 +1166,10 @@ void read_stage(V prog, gfx::Stage stage, const std::shared_ptr<const ShaderBlob
             if (inline_params) {
                 read_pass_keywords(sp["m_GlobalKeywordIndices"], false, names, data, pv.keywords);
                 read_pass_keywords(sp["m_LocalKeywordIndices"], true, names, data, pv.keywords);
+            } else if (!data.has_keyword_space) {
+                // Unity 2018/2019.2 have no shader-wide m_KeywordNames: m_KeywordIndices index the pass's
+                // m_NameIndices map, the same table the subprogram's parameter names come from.
+                read_pass_keywords(sp["m_KeywordIndices"], false, names, data, pv.keywords);
             } else {
                 V kw = sp["m_KeywordIndices"];
                 pv.keywords.reserve(kw.size());
@@ -2883,7 +2895,6 @@ void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_pt
         return;
     }
     if (!blob->ensure_entries()) return;
-    const std::vector<std::string>& keyword_names = data.keyword_names;
     std::shared_ptr<StageCommonParams> common = parse_common_raw(prog.common, names);
     std::set<std::vector<uint16_t>> seen_keywords;
     for (size_t t = 0; t < prog.player_subprograms.size(); t++) {
@@ -2894,7 +2905,15 @@ void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_pt
             if (!is_d3d11_type(sp.gpu_program_type, stage)) continue;
             ProgramVariant pv;
             pv.gpu_program_type = sp.gpu_program_type;
-            pv.keywords = sp.keyword_indices;
+            if (data.has_keyword_space) {
+                pv.keywords = sp.keyword_indices;
+            } else {
+                pv.keywords.reserve(sp.keyword_indices.size());
+                for (uint16_t raw_index : sp.keyword_indices) {
+                    const int id = intern_pass_keyword(int(raw_index), false, names, data);
+                    if (id >= 0) pv.keywords.push_back(uint16_t(id));
+                }
+            }
             std::sort(pv.keywords.begin(), pv.keywords.end());
             if (!seen_keywords.insert(pv.keywords).second) continue;
             if (sp.blob_index < 0 || size_t(sp.blob_index) >= blob->entries.size()) {
@@ -2915,7 +2934,7 @@ void read_stage_raw(const StageRaw& prog, gfx::Stage stage, const std::shared_pt
             def->pass_is_prepass_final = is_prepass_final;
             def->keyword_names.reserve(pv.keywords.size());
             for (uint16_t k : pv.keywords)
-                if (k < keyword_names.size()) def->keyword_names.push_back(keyword_names[k]);
+                if (k < data.keyword_names.size()) def->keyword_names.push_back(data.keyword_names[k]);
             pv.deferred = std::move(def);
             pv.materialized = false;
             out.variants.push_back(std::move(pv));
